@@ -1,0 +1,70 @@
+package io.openshield.spring;
+
+import io.openshield.core.ShieldEngine;
+import io.openshield.core.telemetry.SecurityEventSink;
+import jakarta.servlet.DispatcherType;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.core.Ordered;
+
+import java.time.Clock;
+import java.util.EnumSet;
+
+/**
+ * Zero-code Spring Boot Auto-Configuration for OpenShield.
+ * <p>
+ * Registers {@link OpenShieldFilter} ahead of Spring Security ({@code HIGHEST_PRECEDENCE + 20})
+ * so quarantined IPs, honeypot scanners, and pre-auth bursts are dropped before expensive
+ * JWT signature verification or database queries run.
+ */
+@AutoConfiguration
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
+@ConditionalOnProperty(prefix = "openshield", name = "enabled", havingValue = "true", matchIfMissing = true)
+@EnableConfigurationProperties(OpenShieldProperties.class)
+public class OpenShieldAutoConfiguration {
+
+    /**
+     * Runs right after container/CORS forwarding filters, well before Spring Security (-100).
+     */
+    public static final int FILTER_ORDER = Ordered.HIGHEST_PRECEDENCE + 20;
+
+    @Bean
+    @ConditionalOnMissingBean(SecurityEventSink.class)
+    public SecurityEventSink openShieldSecurityEventSink() {
+        return new Slf4jSecurityEventSink();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(TrustedClientIpResolver.class)
+    public TrustedClientIpResolver openShieldClientIpResolver(OpenShieldProperties properties) {
+        return new TrustedClientIpResolver(properties.getIpStrategy());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(ShieldEngine.class)
+    public ShieldEngine openShieldEngine(
+            OpenShieldProperties properties,
+            SecurityEventSink eventSink
+    ) {
+        return new ShieldEngine(properties.toShieldConfig(), eventSink, Clock.systemUTC());
+    }
+
+    @Bean
+    public FilterRegistrationBean<OpenShieldFilter> openShieldFilterRegistration(
+            ShieldEngine shieldEngine,
+            TrustedClientIpResolver ipResolver
+    ) {
+        FilterRegistrationBean<OpenShieldFilter> registration = new FilterRegistrationBean<>();
+        registration.setFilter(new OpenShieldFilter(shieldEngine, ipResolver));
+        registration.setName("openShieldFilter");
+        registration.setOrder(FILTER_ORDER);
+        registration.setDispatcherTypes(EnumSet.of(DispatcherType.REQUEST));
+        registration.addUrlPatterns("/*");
+        return registration;
+    }
+}

@@ -1,0 +1,32 @@
+{
+  "name": "@openshield/nextjs",
+  "version": "0.1.0",
+  "description": "Plug-and-play runtime application security shield for Next.js App Router (proxy, honeypots, sliding-window burst guard, auto-quarantine, negative-cache lookup armor, and security headers).",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run"
+  },
+  "peerDependencies": {
+    "next": ">=15.0.0"
+  },
+  "peerDependenciesMeta": {
+    "next": {
+      "optional": true
+    }
+  }
+}

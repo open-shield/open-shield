@@ -1,0 +1,85 @@
+export type ShieldMode = "enforce" | "observe";
+
+export type BlockReason =
+  | "NONE"
+  | "QUARANTINED"
+  | "HONEYPOT_TRAP"
+  | "PATH_TRAVERSAL"
+  | "PRE_AUTH_BURST"
+  | "ENUMERATION_THRESHOLD";
+
+export type SecurityEventType =
+  | "HONEYPOT_TRIGGERED"
+  | "PATH_TRAVERSAL_DETECTED"
+  | "PRE_AUTH_BURST_EXCEEDED"
+  | "ENUMERATION_QUARANTINED";
+
+export type IpResolutionStrategy =
+  | "rightmost_forwarded_for"
+  | "cloudflare"
+  | "direct";
+
+export interface SecurityEvent {
+  readonly timestamp: string;
+  readonly type: SecurityEventType;
+  readonly reason: BlockReason;
+  readonly enforced: boolean;
+  readonly actorHash: string;
+  readonly method: string;
+  readonly sanitizedPath: string;
+  readonly strikeCount: number;
+  readonly banDurationSeconds: number;
+  readonly matchedRule: string;
+}
+
+export interface ShieldMetricsSnapshot {
+  readonly enabled: boolean;
+  readonly mode: ShieldMode;
+  readonly startedAt: string;
+  readonly capturedAt: string;
+  readonly totalRequestsEvaluated: number;
+  readonly totalThreatsFlagged: number;
+  readonly totalRequestsBlocked: number;
+  readonly countsByReason: Readonly<Record<Exclude<BlockReason, "NONE">, number>>;
+  readonly recentEvents: readonly SecurityEvent[];
+}
+
+export interface ShieldDecision {
+  readonly allowed: boolean;
+  readonly wouldBlockInEnforce: boolean;
+  readonly reason: BlockReason;
+  readonly httpStatus: number;
+  readonly retryAfterSeconds: number;
+  readonly strikeCount: number;
+  readonly matchedRule: string | null;
+}
+
+export interface NextShieldOptions {
+  readonly enabled?: boolean;
+  readonly mode?: ShieldMode;
+  readonly ipStrategy?: IpResolutionStrategy;
+  readonly maxTrackedActors?: number;
+  readonly safeExcludedPaths?: readonly string[];
+  readonly privacySaltSeed?: string;
+  readonly clock?: () => number;
+  readonly onEvent?: (event: SecurityEvent) => void;
+  readonly honeypot?: {
+    readonly enabled?: boolean;
+    readonly banSeconds?: number;
+    readonly httpStatus?: number;
+    readonly extraPaths?: readonly string[];
+    readonly extraPrefixes?: readonly string[];
+  };
+  readonly preAuthBurst?: {
+    readonly enabled?: boolean;
+    readonly maxRequests?: number;
+    readonly windowSeconds?: number;
+  };
+  readonly autoQuarantine?: {
+    readonly enabled?: boolean;
+    readonly maxErrors?: number;
+    readonly windowSeconds?: number;
+    readonly baseBanSeconds?: number;
+    readonly maxBanSeconds?: number;
+  };
+}

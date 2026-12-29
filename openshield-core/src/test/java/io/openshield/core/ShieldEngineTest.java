@@ -1,0 +1,232 @@
+package io.openshield.core;
+
+import io.openshield.core.internal.BoundedTtlStore;
+import io.openshield.core.telemetry.SecurityEvent;
+import io.openshield.core.telemetry.SecurityEventType;
+import org.junit.jupiter.api.Test;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class ShieldEngineTest {
+
+    static final class MutableClock extends Clock {
+        private Instant current;
+
+        MutableClock(Instant initial) {
+            this.current = initial;
+        }
+
+        void advanceSeconds(long seconds) {
+            this.current = this.current.plus(Duration.ofSeconds(seconds));
+        }
+
+        void advanceMillis(long millis) {
+            this.current = this.current.plusMillis(millis);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return current;
+        }
+    }
+
+    @Test
+    void honeypotTrapImmediatelyQuarantinesAttackerAndBlocksSubsequentValidRoutes() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-29T12:00:00Z"));
+        List<SecurityEvent> events = new ArrayList<>();
+        ShieldConfig config = ShieldConfig.builder()
+                .honeypotBanSeconds(3600)
+                .privacySaltSeed("test-seed")
+                .build();
+        ShieldEngine engine = new ShieldEngine(config, events::add, clock);
+
+        // 1. Scanner hits /.env with sensitive query string -> blocked and quarantined
+        ShieldDecision trapHit = engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/.env?leak=secret_token\r\nInjected:1", "198.51.100.42"));
+        assertFalse(trapHit.allowed());
+        assertEquals(BlockReason.HONEYPOT_TRAP, trapHit.reason());
+        assertEquals(403, trapHit.httpStatus());
+        assertEquals(3600L, trapHit.retryAfterSeconds());
+
+        // Verify GDPR anonymization and query/CRLF stripping in telemetry
+        assertEquals(1, events.size());
+        SecurityEvent event = events.getFirst();
+        assertEquals(SecurityEventType.HONEYPOT_TRIGGERED, event.type());
+        assertTrue(event.actorHash().startsWith("act_"));
+        assertFalse(event.actorHash().contains("198.51.100.42"));
+        assertEquals("/.env", event.sanitizedPath());
+
+        // 2. Same IP now requests a legitimate public route -> immediately dropped as QUARANTINED
+        clock.advanceSeconds(10);
+        ShieldDecision followUp = engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/api/v1/public/items", "198.51.100.42"));
+        assertFalse(followUp.allowed());
+        assertEquals(BlockReason.QUARANTINED, followUp.reason());
+        assertEquals(3590L, followUp.retryAfterSeconds());
+
+        // 3. Different legitimate user IP is completely unaffected
+        ShieldDecision legitUser = engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/api/v1/public/items", "203.0.113.7"));
+        assertTrue(legitUser.allowed());
+
+        // 4. Snapshot exposes live counters and recent anonymized events
+        var snapshot = engine.snapshot();
+        assertEquals(3L, snapshot.totalRequestsEvaluated());
+        assertEquals(2L, snapshot.totalThreatsFlagged());
+        assertEquals(2L, snapshot.totalRequestsBlocked());
+        assertEquals(1L, snapshot.countsByReason().get(BlockReason.HONEYPOT_TRAP));
+        assertEquals(1L, snapshot.countsByReason().get(BlockReason.QUARANTINED));
+        assertEquals(1, snapshot.recentEvents().size());
+    }
+
+    @Test
+    void honeypotCatchesPercentEncodedObfuscationPathTraversalAndBackupExtensions() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-29T12:00:00Z"));
+        ShieldEngine engine = new ShieldEngine(ShieldConfig.defaults(), event -> {
+        }, clock);
+
+        // Single & double encoded /.env and traversal tricks
+        assertFalse(engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/%2eenv", "198.51.100.1")).allowed());
+        assertFalse(engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "///WP-LOGIN.PHP", "198.51.100.2")).allowed());
+        assertFalse(engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/ dump.sql".replace(" ", ""), "198.51.100.3")).allowed());
+
+        ShieldDecision traversal = engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/actuator/health/%2e%2e/%2e%2e/etc/passwd", "198.51.100.4"));
+        assertFalse(traversal.allowed());
+        assertEquals(BlockReason.PATH_TRAVERSAL, traversal.reason());
+    }
+
+    @Test
+    void slidingWindowPreventsTwoTimesFixedWindowBoundaryExploit() {
+        // Start at 00:00:09.000 (90% into the first 10-second window [0s..10s))
+        MutableClock clock = new MutableClock(Instant.ofEpochMilli(9_000L));
+        ShieldConfig config = ShieldConfig.builder()
+                .preAuthBurstMaxRequests(10)
+                .preAuthBurstWindowSeconds(10)
+                .build();
+        ShieldEngine engine = new ShieldEngine(config, event -> {
+        }, clock);
+
+        // Attacker fires 10 requests at t=9.0s (all allowed, fills window 0)
+        for (int i = 0; i < 10; i++) {
+            assertTrue(engine.evaluateRequest(
+                    ShieldRequestContext.anonymous("GET", "/api/items", "192.0.2.55")).allowed());
+        }
+
+        // Advance just 2.0 seconds to t=11.0s (10% into window 1: previous weight = 0.9 -> 10 * 0.9 = 9.0)
+        // A naive fixed-window limiter would allow 10 MORE requests here (20 req in 2s!).
+        // Sliding window allows only 1 request (9.0 + 1 <= 10), then blocks the 2nd!
+        clock.advanceMillis(2_000L);
+        assertTrue(engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/api/items", "192.0.2.55")).allowed());
+
+        ShieldDecision burstBlocked = engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/api/items", "192.0.2.55"));
+        assertFalse(burstBlocked.allowed());
+        assertEquals(BlockReason.PRE_AUTH_BURST, burstBlocked.reason());
+        assertEquals(429, burstBlocked.httpStatus());
+
+        // Once the window fully passes without further flooding, user recovers cleanly (not permanently banned)
+        clock.advanceSeconds(15);
+        assertTrue(engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/api/items", "192.0.2.55")).allowed());
+    }
+
+    @Test
+    void enumerationAutoQuarantineTriggersAndEscalatesFourFoldOnRepeatOffenders() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-29T14:00:00Z"));
+        ShieldConfig config = ShieldConfig.builder()
+                .autoQuarantineMaxErrors(5)
+                .autoQuarantineWindowSeconds(30)
+                .autoQuarantineBaseBanSeconds(60)
+                .autoQuarantineMaxBanSeconds(3600)
+                .build();
+        ShieldEngine engine = new ShieldEngine(config, event -> {
+        }, clock);
+
+        // Strike 1: Authenticated user probes 5 forbidden/missing patient IDs
+        for (int i = 1; i <= 5; i++) {
+            ShieldRequestContext ctx = new ShieldRequestContext("GET", "/api/v1/records/" + i, "198.51.100.88", "user-uuid-1");
+            assertTrue(engine.evaluateRequest(ctx).allowed());
+            engine.recordResponseStatus(ctx, 403);
+        }
+
+        // Next request is quarantined for baseBanSeconds (60s), even if attacker drops auth token on same IP!
+        ShieldDecision strike1Block = engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/api/v1/public/search", "198.51.100.88"));
+        assertFalse(strike1Block.allowed());
+        assertEquals(BlockReason.QUARANTINED, strike1Block.reason());
+        assertEquals(60L, strike1Block.retryAfterSeconds());
+        assertEquals(1, strike1Block.strikeCount());
+
+        // Wait 61 seconds for first quarantine to expire
+        clock.advanceSeconds(61);
+        assertTrue(engine.evaluateRequest(
+                new ShieldRequestContext("GET", "/api/v1/records/ok", "198.51.100.88", "user-uuid-1")).allowed());
+
+        // Strike 2: Attacker resumes probing 5 more records -> escalated 4x ban (240 seconds!)
+        for (int i = 10; i < 15; i++) {
+            ShieldRequestContext ctx = new ShieldRequestContext("GET", "/api/v1/records/" + i, "198.51.100.88", "user-uuid-1");
+            engine.recordResponseStatus(ctx, 404);
+        }
+
+        ShieldDecision strike2Block = engine.evaluateRequest(
+                new ShieldRequestContext("GET", "/api/v1/records/99", "198.51.100.88", "user-uuid-1"));
+        assertFalse(strike2Block.allowed());
+        assertEquals(240L, strike2Block.retryAfterSeconds());
+        assertEquals(2, strike2Block.strikeCount());
+    }
+
+    @Test
+    void observeModeEmitsTelemetryWithoutDisruptingTraffic() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-29T15:00:00Z"));
+        List<SecurityEvent> events = new ArrayList<>();
+        ShieldConfig config = ShieldConfig.builder()
+                .mode(ShieldMode.OBSERVE)
+                .build();
+        ShieldEngine engine = new ShieldEngine(config, events::add, clock);
+
+        ShieldDecision decision = engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/.git/config", "198.51.100.77"));
+
+        assertTrue(decision.allowed(), "OBSERVE mode must never block requests");
+        assertTrue(decision.wouldBlockInEnforce(), "OBSERVE mode must flag wouldBlockInEnforce");
+        assertEquals(BlockReason.HONEYPOT_TRAP, decision.reason());
+        assertEquals(1, events.size());
+        assertFalse(events.getFirst().enforced());
+    }
+
+    @Test
+    void boundedTtlStoreCapsMemoryUnderMillionsOfSpoofedIps() {
+        BoundedTtlStore<Integer> store = new BoundedTtlStore<>(256);
+        long now = 1_000_000L;
+        for (int i = 0; i < 2_500; i++) {
+            final int val = i;
+            store.compute("10.0." + (i / 256) + "." + (i % 256), now,
+                    (k, existing) -> new BoundedTtlStore.ExpiringValue<>(val, now + 60_000L));
+        }
+        assertTrue(store.estimatedSize() <= 256,
+                "Store size must remain strictly bounded: actual=" + store.estimatedSize());
+    }
+}

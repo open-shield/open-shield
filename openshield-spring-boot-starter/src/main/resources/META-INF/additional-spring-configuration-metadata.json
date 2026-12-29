@@ -1,0 +1,93 @@
+{
+  "properties": [
+    {
+      "name": "openshield.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Enables or disables the OpenShield runtime protection filter.",
+      "defaultValue": true
+    },
+    {
+      "name": "openshield.mode",
+      "type": "io.openshield.core.ShieldMode",
+      "description": "Operating mode: ENFORCE actively blocks threats; OBSERVE logs telemetry without blocking.",
+      "defaultValue": "enforce"
+    },
+    {
+      "name": "openshield.ip-strategy",
+      "type": "io.openshield.spring.IpResolutionStrategy",
+      "description": "Anti-spoofing strategy for extracting the real client IP address.",
+      "defaultValue": "rightmost_forwarded_for"
+    },
+    {
+      "name": "openshield.max-tracked-actors",
+      "type": "java.lang.Integer",
+      "description": "Maximum number of concurrent actors tracked in RAM (protects against memory-exhaustion DDoS).",
+      "defaultValue": 50000
+    },
+    {
+      "name": "openshield.honeypot.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Enables deception honeypot traps (/.env, /.git, /wp-login.php, path traversal, etc.).",
+      "defaultValue": true
+    },
+    {
+      "name": "openshield.honeypot.ban-seconds",
+      "type": "java.lang.Long",
+      "description": "Quarantine duration in seconds when an actor triggers a honeypot trap.",
+      "defaultValue": 86400
+    },
+    {
+      "name": "openshield.honeypot.extra-paths",
+      "type": "java.util.List<java.lang.String>",
+      "description": "Additional custom exact paths to treat as honeypot traps."
+    },
+    {
+      "name": "openshield.pre-auth-burst.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Enables pre-authentication sliding-window IP burst throttling.",
+      "defaultValue": true
+    },
+    {
+      "name": "openshield.pre-auth-burst.max-requests",
+      "type": "java.lang.Integer",
+      "description": "Maximum requests allowed per IP within the pre-auth burst window.",
+      "defaultValue": 120
+    },
+    {
+      "name": "openshield.pre-auth-burst.window-seconds",
+      "type": "java.lang.Integer",
+      "description": "Sliding window duration in seconds for pre-auth burst detection.",
+      "defaultValue": 10
+    },
+    {
+      "name": "openshield.auto-quarantine.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Enables automatic progressive quarantine on 401/403/404 enumeration bursts.",
+      "defaultValue": true
+    },
+    {
+      "name": "openshield.auto-quarantine.max-errors",
+      "type": "java.lang.Integer",
+      "description": "Number of 401/403/404 responses within the window that triggers auto-quarantine.",
+      "defaultValue": 20
+    },
+    {
+      "name": "openshield.auto-quarantine.window-seconds",
+      "type": "java.lang.Integer",
+      "description": "Sliding window duration in seconds for tracking suspicious 401/403/404 responses.",
+      "defaultValue": 30
+    },
+    {
+      "name": "openshield.auto-quarantine.base-ban-seconds",
+      "type": "java.lang.Long",
+      "description": "Initial quarantine duration in seconds on first enumeration strike (escalates 4x on repeat strikes).",
+      "defaultValue": 900
+    },
+    {
+      "name": "openshield.auto-quarantine.max-ban-seconds",
+      "type": "java.lang.Long",
+      "description": "Maximum escalated quarantine duration in seconds.",
+      "defaultValue": 86400
+    }
+  ]
+}

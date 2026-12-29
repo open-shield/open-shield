@@ -1,0 +1,187 @@
+import { describe, expect, it } from "vitest";
+import {
+  HEADER_SHIELD_OBSERVED,
+  buildHardenedSecurityHeaders,
+  createCspReportGuard,
+  createNegativeLookupGuard,
+  createNextShield,
+} from "./index.js";
+import type { SecurityEvent } from "./types.js";
+
+describe("@openshield/nextjs", () => {
+  it("blocks honeypot scanners, defeats X-Forwarded-For spoofing, and records sanitized telemetry", async () => {
+    let now = 1_700_000_000_000;
+    const events: SecurityEvent[] = [];
+    const shield = createNextShield({
+      clock: () => now,
+      privacySaltSeed: "test-seed",
+      onEvent: (ev) => events.push(ev),
+    });
+
+    let downstreamCalled = 0;
+    const wrapped = shield.wrapProxy(async () => {
+      downstreamCalled += 1;
+      return new Response("ok", { status: 200 });
+    });
+
+    // 1. Scanner hits /.env while forging leftmost X-Forwarded-For
+    const trapRes = await wrapped(
+      new Request("https://med-flow.it/.env?secret=abc\r\ninject", {
+        headers: { "x-forwarded-for": "1.1.1.1, 203.0.113.50" },
+      }),
+    );
+    expect(trapRes.status).toBe(403);
+    expect(downstreamCalled).toBe(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.actorHash).toMatch(/^act_[0-9a-f]{16}$/);
+    expect(events[0]?.sanitizedPath).toBe("/.env");
+
+    // 2. Same peer IP rotates forged X-Forwarded-For and hits a valid public route -> still blocked!
+    now += 5_000;
+    const followUp = await wrapped(
+      new Request("https://med-flow.it/search", {
+        headers: { "x-forwarded-for": "8.8.8.8, 203.0.113.50" },
+      }),
+    );
+    expect(followUp.status).toBe(403);
+    expect(downstreamCalled).toBe(0);
+
+    const snap = shield.snapshot();
+    expect(snap.totalRequestsEvaluated).toBe(2);
+    expect(snap.totalRequestsBlocked).toBe(2);
+    expect(snap.countsByReason.HONEYPOT_TRAP).toBe(1);
+    expect(snap.countsByReason.QUARANTINED).toBe(1);
+  });
+
+  it("prevents 2x sliding-window boundary bursts and escalates enumeration bans 4x", async () => {
+    let now = 9_000; // 90% into first 10s window
+    const shield = createNextShield({
+      clock: () => now,
+      onEvent: () => {},
+      preAuthBurst: { maxRequests: 10, windowSeconds: 10 },
+      autoQuarantine: { maxErrors: 4, windowSeconds: 30, baseBanSeconds: 60, maxBanSeconds: 3600 },
+    });
+
+    const okHandler = shield.wrapProxy(async () => new Response("ok", { status: 200 }));
+    for (let i = 0; i < 10; i++) {
+      const res = await okHandler(
+        new Request("https://med-flow.it/search", { headers: { "x-forwarded-for": "198.51.100.9" } }),
+      );
+      expect(res.status).toBe(200);
+    }
+
+    // 2 seconds later (11.0s): sliding window allows 1 more, then throttles 429
+    now = 11_000;
+    expect(
+      (
+        await okHandler(
+          new Request("https://med-flow.it/search", { headers: { "x-forwarded-for": "198.51.100.9" } }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await okHandler(
+          new Request("https://med-flow.it/search", { headers: { "x-forwarded-for": "198.51.100.9" } }),
+        )
+      ).status,
+    ).toBe(429);
+
+    // Enumeration escalation test on another IP
+    now = 100_000;
+    const notFoundHandler = shield.wrapProxy(async () => new Response("missing", { status: 404 }));
+    for (let i = 0; i < 4; i++) {
+      await notFoundHandler(
+        new Request(`https://med-flow.it/doctor/${i}`, { headers: { "x-forwarded-for": "198.51.100.20" } }),
+      );
+    }
+    const strike1 = await okHandler(
+      new Request("https://med-flow.it/search", { headers: { "x-forwarded-for": "198.51.100.20" } }),
+    );
+    expect(strike1.status).toBe(403);
+    expect(strike1.headers.get("Retry-After")).toBe("60");
+
+    now += 61_000;
+    for (let i = 0; i < 4; i++) {
+      await notFoundHandler(
+        new Request(`https://med-flow.it/doctor/b${i}`, { headers: { "x-forwarded-for": "198.51.100.20" } }),
+      );
+    }
+    const strike2 = await okHandler(
+      new Request("https://med-flow.it/search", { headers: { "x-forwarded-for": "198.51.100.20" } }),
+    );
+    expect(strike2.status).toBe(403);
+    expect(strike2.headers.get("Retry-After")).toBe("240");
+  });
+
+  it("supports observe mode, negative lookup cache-miss armor, per-IP CSP guard, and hardened headers", async () => {
+    const observeShield = createNextShield({ mode: "observe", onEvent: () => {} });
+    const observeProxy = observeShield.wrapProxy(async () => new Response("ok", { status: 200 }));
+    const res = await observeProxy(new Request("https://med-flow.it/%252e%252e/secret"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get(HEADER_SHIELD_OBSERVED)).toBe("PATH_TRAVERSAL");
+
+    const passwdRes = await observeProxy(
+      new Request("https://med-flow.it/%2e%2e/etc/passwd", {
+        headers: { "x-forwarded-for": "198.51.100.51" },
+      }),
+    );
+    expect(passwdRes.headers.get(HEADER_SHIELD_OBSERVED)).toBe("HONEYPOT_TRAP");
+
+    // Negative lookup guard stops repeated misses & random UUID spraying
+    let backendCalls = 0;
+    const lookupGuard = createNegativeLookupGuard<string>({ maxMissesPerIp: 3 });
+    const miss1 = await lookupGuard.resolveOrNull("uuid-missing-1", "192.0.2.1", async () => {
+      backendCalls += 1;
+      return null;
+    });
+    const miss1Cached = await lookupGuard.resolveOrNull("uuid-missing-1", "192.0.2.1", async () => {
+      backendCalls += 1;
+      return null;
+    });
+    expect(miss1).toBeNull();
+    expect(miss1Cached).toBeNull();
+    expect(backendCalls).toBe(1); // 2nd call hit negative cache!
+
+    await lookupGuard.resolveOrNull("uuid-missing-2", "192.0.2.1", async () => {
+      backendCalls += 1;
+      return null;
+    });
+    await lookupGuard.resolveOrNull("uuid-missing-3", "192.0.2.1", async () => {
+      backendCalls += 1;
+      return null;
+    });
+    // 4th distinct random UUID from same IP is short-circuited without hitting upstream!
+    await lookupGuard.resolveOrNull("uuid-missing-4", "192.0.2.1", async () => {
+      backendCalls += 1;
+      return "should-not-run";
+    });
+    expect(backendCalls).toBe(3);
+
+    // Per-IP CSP report guard isolates spammer IP from legitimate user IP
+    const cspGuard = createCspReportGuard({ maxReportsPerIpPerMinute: 2, maxGlobalReportsPerMinute: 10 });
+    const spamReq = () => new Request("https://med-flow.it/api/csp-report", { headers: { "x-forwarded-for": "192.0.2.99" } });
+    expect(cspGuard.shouldAcceptReport(spamReq())).toBe(true);
+    expect(cspGuard.shouldAcceptReport(spamReq())).toBe(true);
+    expect(cspGuard.shouldAcceptReport(spamReq())).toBe(false);
+    expect(
+      cspGuard.shouldAcceptReport(
+        new Request("https://med-flow.it/api/csp-report", { headers: { "x-forwarded-for": "198.51.100.5" } }),
+      ),
+    ).toBe(true);
+
+    // Hardened headers
+    const headers = buildHardenedSecurityHeaders({
+      enforcedFormActionOrigins: ["'self'", "https://accounts.google.com"],
+    });
+    expect(headers.find((h) => h.key === "Strict-Transport-Security")?.value).toBe(
+      "max-age=31536000; includeSubDomains",
+    );
+    expect(headers.find((h) => h.key === "Cross-Origin-Opener-Policy")?.value).toBe(
+      "same-origin-allow-popups",
+    );
+    expect(headers.find((h) => h.key === "Content-Security-Policy")?.value).toContain(
+      "form-action 'self' https://accounts.google.com",
+    );
+  });
+});
