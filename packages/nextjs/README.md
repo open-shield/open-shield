@@ -1,4 +1,4 @@
-# `@openshield/nextjs`
+# `@open-shield/nextjs`
 
 Plug-and-play, zero-dependency runtime application security shield for **Next.js 15 & 16 App Router** (`src/proxy.ts`, Edge & Node runtimes) — built with full parity alongside `io.openshield:openshield-spring-boot-starter`.
 
@@ -26,10 +26,10 @@ Plug-and-play, zero-dependency runtime application security shield for **Next.js
 
 ```bash
 # From npm (once published)
-npm install @openshield/nextjs
+npm install @open-shield/nextjs
 
 # Or directly from a signed GitHub Release tarball
-npm install https://github.com/oraziospada17/open-shield/releases/download/v0.6.0/openshield-nextjs-0.6.0.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v0.7.1/openshield-nextjs-0.7.1.tgz
 ```
 
 ### Protect Your Next.js Proxy
@@ -39,7 +39,7 @@ import {
   createControlPlaneManager,
   createNextShield,
   fingerprintToken,
-} from "@openshield/nextjs";
+} from "@open-shield/nextjs";
 import { NextResponse, type NextRequest } from "next/server";
 
 export const shield = createNextShield({

@@ -1,17 +1,17 @@
 {
-  "name": "@openshield/nextjs",
-  "version": "0.7.0",
+  "name": "@open-shield/nextjs",
+  "version": "0.7.1",
   "description": "Zero-latency runtime application security shield for Next.js App Router (honeypots, sliding-window burst guard, Token-Bucket cost quotas, shared-NAT immunity, anti-exfiltration DLP, zero-CAPTCHA form armor, AI prompt-injection/wallet shield, and GDPR Art. 32 Control Plane).",
   "license": "Apache-2.0",
   "author": "Orazio Spada <orazio.spada.92@gmail.com>",
-  "homepage": "https://github.com/oraziospada17/open-shield#readme",
+  "homepage": "https://github.com/open-shield/open-shield#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/oraziospada17/open-shield.git",
+    "url": "git+https://github.com/open-shield/open-shield.git",
     "directory": "packages/nextjs"
   },
   "bugs": {
-    "url": "https://github.com/oraziospada17/open-shield/issues"
+    "url": "https://github.com/open-shield/open-shield/issues"
   },
   "keywords": [
     "nextjs",

@@ -1,14 +1,14 @@
-# OpenShield (`io.openshield` · `@openshield/nextjs`)
+# OpenShield (`io.openshield` · `@open-shield/nextjs`)
 
-[![OpenShield CI](https://github.com/oraziospada17/open-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/oraziospada17/open-shield/actions/workflows/ci.yml)
-[![Release SDKs](https://github.com/oraziospada17/open-shield/actions/workflows/release-sdk.yml/badge.svg)](https://github.com/oraziospada17/open-shield/actions/workflows/release-sdk.yml)
+[![OpenShield CI](https://github.com/open-shield/open-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/open-shield/open-shield/actions/workflows/ci.yml)
+[![Release SDKs](https://github.com/open-shield/open-shield/actions/workflows/release-sdk.yml/badge.svg)](https://github.com/open-shield/open-shield/actions/workflows/release-sdk.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Java 21+](https://img.shields.io/badge/Java-21%2B-orange.svg)](./pom.xml)
 [![Next.js 15/16](https://img.shields.io/badge/Next.js-15%20%7C%2016-black.svg)](./packages/nextjs)
 
 **OpenShield** is a plug-and-play, zero-latency **Runtime Application Security & Compliance Engine** for modern SaaS portals, healthcare/fintech workspaces, and AI-enabled APIs.
 
-It ships with full **Java 21+ / Spring Boot** (`io.openshield:openshield-core`, `io.openshield:openshield-spring-boot-starter`) and **TypeScript / Next.js** (`@openshield/nextjs`) parity, **zero external database/Redis dependencies** on the hot path, and live **`OBSERVE` <-> `ENFORCE` runtime hot-swap**.
+It ships with full **Java 21+ / Spring Boot** (`io.openshield:openshield-core`, `io.openshield:openshield-spring-boot-starter`) and **TypeScript / Next.js** (`@open-shield/nextjs`) parity, **zero external database/Redis dependencies** on the hot path, and live **`OBSERVE` <-> `ENFORCE` runtime hot-swap**.
 
 ---
 
@@ -46,18 +46,18 @@ OpenShield runs **inside your application boundary** in microseconds (`O(1)` loc
 <repositories>
     <repository>
         <id>github-openshield</id>
-        <url>https://maven.pkg.github.com/oraziospada17/open-shield</url>
+        <url>https://maven.pkg.github.com/open-shield/open-shield</url>
     </repository>
 </repositories>
 
 <dependency>
     <groupId>io.openshield</groupId>
     <artifactId>openshield-spring-boot-starter</artifactId>
-    <version>0.6.0</version>
+    <version>0.7.1</version>
 </dependency>
 ```
 
-*(Air-gapped / zero-token builds can also vendor the signed JARs directly from [GitHub Releases](https://github.com/oraziospada17/open-shield/releases) — see [PUBLISHING.md](./PUBLISHING.md).)*
+*(Air-gapped / zero-token builds can also vendor the signed JARs directly from [GitHub Releases](https://github.com/open-shield/open-shield/releases) — see [PUBLISHING.md](./PUBLISHING.md).)*
 
 #### 2. Configure (`application.yml`)
 
@@ -86,19 +86,19 @@ openshield:
 
 ---
 
-### B. Next.js 15 & 16 App Router (`@openshield/nextjs`)
+### B. Next.js 15 & 16 App Router (`@open-shield/nextjs`)
 
 ```bash
 # From npm
-npm install @openshield/nextjs
+npm install @open-shield/nextjs
 
 # Or directly from GitHub Releases (zero auth required)
-npm install https://github.com/oraziospada17/open-shield/releases/download/v0.6.0/openshield-nextjs-0.6.0.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v0.7.1/openshield-nextjs-0.7.1.tgz
 ```
 
 ```ts
 // src/proxy.ts
-import { createControlPlaneManager, createNextShield } from "@openshield/nextjs";
+import { createControlPlaneManager, createNextShield } from "@open-shield/nextjs";
 import { NextResponse, type NextRequest } from "next/server";
 
 const shield = createNextShield({
@@ -116,7 +116,7 @@ export const proxy = shield.wrapProxy(async (_req: NextRequest) => NextResponse.
 
 - [`openshield-core`](./openshield-core): Pure Java 21+ zero-dependency decision engine, sliding-window & Token-Bucket stores, DLP tracker, `FormShield`, `AiPromptShield`, `AiWalletShield`, and `ControlPlaneManager`.
 - [`openshield-spring-boot-starter`](./openshield-spring-boot-starter): Auto-configured servlet filter (`OpenShieldFilter`), Spring Security role-aware quota & DLP interceptor (`OpenShieldQuotaInterceptor`), `@ShieldQuota` / `@ShieldProtectedResource` annotations, and RFC 7807 `application/problem+json` responses.
-- [`packages/nextjs`](./packages/nextjs): Zero-dependency ESM TypeScript SDK (`@openshield/nextjs`) for Next.js App Router, Edge, and Node.js runtimes.
+- [`packages/nextjs`](./packages/nextjs): Zero-dependency ESM TypeScript SDK (`@open-shield/nextjs`) for Next.js App Router, Edge, and Node.js runtimes.
 
 ---
 
@@ -137,5 +137,5 @@ npm run build
 
 ## Open-Core Licensing & Commercial Control Plane
 
-- **Open-Core Data Plane SDKs (`openshield-core`, `openshield-spring-boot-starter`, `@openshield/nextjs`)**: Licensed under the permissive **[Apache License 2.0](./LICENSE)** — safe to embed in commercial SaaS, healthcare, fintech, and enterprise applications with zero runtime lock-in.
+- **Open-Core Data Plane SDKs (`openshield-core`, `openshield-spring-boot-starter`, `@open-shield/nextjs`)**: Licensed under the permissive **[Apache License 2.0](./LICENSE)** — safe to embed in commercial SaaS, healthcare, fintech, and enterprise applications with zero runtime lock-in.
 - **OpenShield Commercial Control Plane & Enterprise Governance**: Multi-service centralized dashboard, cross-instance ban synchronization, managed webhook alerting, and custom DPO/ISO 27001 compliance packs. For B2B licensing, architecture consulting, or enterprise onboarding, see [PUBLISHING.md](./PUBLISHING.md) or contact **Orazio Spada** (`orazio.spada.92@gmail.com`).
