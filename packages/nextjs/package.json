@@ -1,7 +1,32 @@
 {
   "name": "@openshield/nextjs",
   "version": "0.4.1",
-  "description": "Plug-and-play runtime application security shield for Next.js App Router (proxy, honeypots, sliding-window burst guard, auto-quarantine, negative-cache lookup armor, and security headers).",
+  "description": "Zero-latency runtime application security shield for Next.js App Router (honeypots, sliding-window burst guard, Token-Bucket cost quotas, shared-NAT immunity, anti-exfiltration DLP, zero-CAPTCHA form armor, AI prompt-injection/wallet shield, and GDPR Art. 32 Control Plane).",
+  "license": "Apache-2.0",
+  "author": "Orazio Spada <orazio.spada.92@gmail.com>",
+  "homepage": "https://github.com/oraziospada17/open-shield#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oraziospada17/open-shield.git",
+    "directory": "packages/nextjs"
+  },
+  "bugs": {
+    "url": "https://github.com/oraziospada17/open-shield/issues"
+  },
+  "keywords": [
+    "nextjs",
+    "security",
+    "waf",
+    "rasp",
+    "rate-limit",
+    "token-bucket",
+    "honeypot",
+    "dlp",
+    "prompt-injection",
+    "ai-security",
+    "gdpr",
+    "nis2"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -17,9 +42,16 @@
     "README.md"
   ],
   "sideEffects": false,
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepack": "npm run build"
   },
   "peerDependencies": {
     "next": ">=15.0.0"
@@ -28,5 +60,9 @@
     "next": {
       "optional": true
     }
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
   }
 }

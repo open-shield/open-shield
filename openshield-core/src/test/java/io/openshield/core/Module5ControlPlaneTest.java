@@ -73,7 +73,7 @@ class Module5ControlPlaneTest {
         AiWalletShield wallet = new AiWalletShield(330_000L, 2_750_000L, 2_500_000L, 15_000_000L, 512, Clock.systemUTC());
         ControlPlaneSyncClient client = new ControlPlaneSyncClient(
                 "https://cloud.openshield.io/api/v1/sync",
-                "medflow-prod",
+                "acme-saas-prod",
                 "osk_test",
                 "hmac-secret-123"
         );
@@ -101,7 +101,7 @@ class Module5ControlPlaneTest {
         assertEquals(evalBefore, engine.snapshot().totalRequestsEvaluated());
 
         // 3. GDPR Art. 32 / OWASP Attestation Report includes SHA-256 integrity digest & Markdown
-        ComplianceAuditReport report = manager.generateComplianceReport("MedFlow Healthcare Portal");
+        ComplianceAuditReport report = manager.generateComplianceReport("Acme Cloud Portal");
         assertTrue(report.selfTestVerified());
         assertEquals(100, report.postureScore());
         assertEquals("A+", report.postureGrade());

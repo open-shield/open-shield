@@ -1,40 +1,141 @@
-# OpenShield (`io.openshield` / `@openshield/nextjs`) — v0.4.0
+# OpenShield (`io.openshield` · `@openshield/nextjs`)
 
-Plug-and-play, zero-latency runtime application security shield and B2B Control Plane for modern SaaS portals and APIs.
-Built with full Java (`io.openshield:openshield-core`, `io.openshield:openshield-spring-boot-starter`) and TypeScript (`@openshield/nextjs`) parity, zero external runtime database dependencies, and live `OBSERVE` / `ENFORCE` hot-swap.
+[![OpenShield CI](https://github.com/oraziospada17/open-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/oraziospada17/open-shield/actions/workflows/ci.yml)
+[![Release SDKs](https://github.com/oraziospada17/open-shield/actions/workflows/release-sdk.yml/badge.svg)](https://github.com/oraziospada17/open-shield/actions/workflows/release-sdk.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[![Java 21+](https://img.shields.io/badge/Java-21%2B-orange.svg)](./pom.xml)
+[![Next.js 15/16](https://img.shields.io/badge/Next.js-15%20%7C%2016-black.svg)](./packages/nextjs)
 
-## 5-Module Defense Architecture
+**OpenShield** is a plug-and-play, zero-latency **Runtime Application Security & Compliance Engine** for modern SaaS portals, healthcare/fintech workspaces, and AI-enabled APIs.
 
-### Module 1 — Perimeter Deception, Pre-Auth Burst & Auto-Quarantine
-* **Deception & Honeypot Engine** (`/.env`, `/.git/*`, `/wp-login.php`, `/actuator/heapdump`, `/etc/passwd`, `*.sql`, double URL-encoded path traversal `..` / `%2e%2e`).
-* **Lock-Free Sliding-Window Burst Guard** (eliminates the `2x` boundary-burst exploit of fixed-window rate limiters in `O(1)` memory).
-* **Enumeration & BOLA Auto-Quarantine** (detects `401`/`403`/`404` probing storms and escalates quarantine durations `4x` on repeat strikes).
-* **Memory-Exhaustion DDoS Resistance & GDPR Telemetry** (`BoundedTtlStore` + daily-salted `SHA-256` `PrivacyIpHasher`).
+It ships with full **Java 21+ / Spring Boot** (`io.openshield:openshield-core`, `io.openshield:openshield-spring-boot-starter`) and **TypeScript / Next.js** (`@openshield/nextjs`) parity, **zero external database/Redis dependencies** on the hot path, and live **`OBSERVE` <-> `ENFORCE` runtime hot-swap**.
 
-### Module 2 — Cost-Weighted Token Buckets, Shared-Wi-Fi Immunity & Stolen-Session DLP
-* **Continuous-Refill Token Bucket (`TokenBucketStore`)**: assigns custom token `cost` weights per route plus dedicated route buckets for public signup/lead forms.
-* **Shared-IP NAT Immunity (`ActorTier.TRUSTED`)**: cryptographically verified professionals (`ROLE_DOCTOR`, `ROLE_ADMIN`, Enterprise SaaS tiers) bypass shared-IP NAT quarantines (e.g. shared hospital/clinic Wi-Fi).
-* **Anti-Exfiltration DLP & Surgical Session Revocation (`DistinctResourceTracker` + `RevokedSessionStore`)**: tracks distinct protected records accessed per session window and revokes stolen token SHA-256 fingerprints (`HTTP 401 SESSION_REVOKED`) while alerting both the user and platform admins.
+---
 
-### Module 3 — Zero-CAPTCHA Form & Browser Armor
-* **Invisible Form Bot Armor (`FormShield` / `createFormShield`)**: blocks headless spam bots via decoy honeypot fields + HMAC-SHA256 signed render-timestamp tokens (`ost1.<ts>.<mac>`).
-* **Offensive Scanner Signature Trap & W3C `Sec-Fetch-Site` CSRF Guard** (`sqlmap`, `nikto`, `nuclei`, `zgrab`, `masscan`, `gobuster`, `acunetix`, `nessus`).
+## Why OpenShield?
 
-### Module 4 — AI Prompt-Injection, Unicode Smuggling & Denial-of-Wallet Shield
-* **Prompt-Injection & ASCII-Smuggling Guard (`AiPromptShield` / `createAiPromptShield`)**: strips invisible Unicode Tag block `U+E0000..U+E007F`, detects EN/IT jailbreaks & special-token breakouts, and wraps untrusted third-party inputs in Microsoft **Spotlighting** cryptographic boundary markers.
-* **Denial-of-Wallet Circuit Breaker (`AiWalletShield` / `createAiWalletShield`)**: enforces Per-Actor Daily Caps and a Global Daily Hard Kill-Switch in micro-currency precision (`1 EUR/USD = 1_000_000 micros`).
+Perimeter CDNs and traditional network WAFs see raw TCP/HTTP packets, not **authenticated application context**. That blind spot creates three painful gaps for modern SaaS teams:
 
-### Module 5 — Commercial Control Plane, Live Lockdown & GDPR Art. 32 Attestation
-* **Zero-Downtime Policy Hot-Swap & Under-Attack Lockdown (`ControlPlaneManager` / `createControlPlaneManager`)**: switch `OBSERVE` <-> `ENFORCE` live without restarting, toggle 1-click **Under-Attack Lockdown** (`4x` tighter anonymous burst limits + forced cross-site CSRF blocking while keeping verified `TRUSTED` professionals unblocked), and manage dynamic IP Allowlists & Manual Quarantines.
-* **0–100 Security Posture Score & Non-Destructive 5-Ring Self-Test**: verifies all 5 defense rings against isolated synthetic attack vectors with microsecond latency measurements.
-* **Cryptographically Sealed GDPR Art. 25/32, NIS2 & OWASP API/LLM Top-10 Audit Report**: generates an executive Markdown/PDF-printable attestation document sealed with a verifiable `SHA-256` digest, plus HMAC-SHA256 authenticated Cloud Control Plane heartbeat sync (`ControlPlaneSyncClient`).
+1. **False Positives on Shared Corporate / Hospital Wi-Fi (NAT)**: When one guest device on a clinic, university, or office Wi-Fi triggers an IP block, traditional IP rate limiters lock out every legitimate professional behind that same public IP.
+2. **Post-Auth Scraping & Stolen Sessions (BOLA / DLP)**: Once malware or a browser extension steals a valid session cookie/JWT, perimeter WAFs wave every request through while hundreds of customer records are quietly exfiltrated.
+3. **LLM Prompt-Injection & Denial-of-Wallet**: Indirect prompt injection (including invisible Unicode `U+E0000` ASCII smuggling) and automated token-draining loops bypass classic regex WAF rules and can burn thousands of euros in cloud AI spend overnight.
 
-## Build & Test
+OpenShield runs **inside your application boundary** in microseconds (`O(1)` lock-free bounded memory), combining perimeter deception with post-authentication role awareness, surgical session revocation, AI guardrails, and cryptographically sealed GDPR Art. 32 compliance attestations.
+
+---
+
+## 5-Ring Defense Architecture
+
+| Ring | Protection Layer | Threats Neutralized | Regulatory & OWASP Mapping |
+| :--- | :--- | :--- | :--- |
+| **Ring 1** | **Perimeter Deception, Double-Decoded Traversal & Sliding-Window Burst** | `.env` / `.git` / `wp-login.php` / `actuator` probes, `%252e%252e` traversal, `2x` window-boundary bursts, `401/403/404` enumeration storms (`4x` progressive quarantine), OOM map floods (`BoundedTtlStore`) | OWASP API4:2023, API8:2023 · GDPR Art. 32(1)(b) |
+| **Ring 2** | **Cost-Weighted Token Buckets, Shared-Wi-Fi NAT Immunity & Stolen-Session DLP** | Expensive endpoint abuse, shared-IP NAT lockouts (`ActorTier.TRUSTED` immunity), mass record scraping (`DistinctResourceTracker` + `401 SESSION_REVOKED` surgical JWT fingerprint kill) | OWASP API1:2023 (BOLA), API6:2023 · GDPR Art. 32(1)(d) & Art. 33 |
+| **Ring 3** | **Zero-CAPTCHA Form & Browser/Scanner Armor** | Headless form spam (`FormShield` decoy + HMAC-SHA256 render-timing tokens `ost1.<ts>.<mac>`), offensive scanners (`sqlmap`, `nikto`, `nuclei`, `zgrab`), cross-site `Sec-Fetch-Site` mutations | OWASP OAT-014, CSRF · GDPR Art. 25 (Zero Third-Party Tracking CAPTCHA) |
+| **Ring 4** | **AI Prompt-Injection, Unicode Smuggling & Denial-of-Wallet Shield** | Invisible Unicode Tag block (`U+E0000..U+E007F`) smuggling, EN/IT jailbreaks, special-token breakouts, untrusted data injection (**Spotlighting**), runaway LLM API bills (`AiWalletShield` micro-currency circuit breaker) | OWASP LLM01:2025, LLM10:2025 · GDPR Art. 32 |
+| **Ring 5** | **Runtime Control Plane, Live Lockdown & GDPR Art. 32 Audit Attestation** | Zero-downtime `OBSERVE` <-> `ENFORCE` hot-swap, 1-click **Under-Attack Lockdown**, dynamic IP Allowlist/Quarantine, 5-Ring non-destructive Self-Test, daily-salted `SHA-256` actor pseudonymization, `SHA-256`-sealed GDPR/NIS2 Audit Report | OWASP API9:2023 · GDPR Art. 25 & Art. 32(1)(d) · NIS2 |
+
+---
+
+## 60-Second Quick Start
+
+### A. Spring Boot (`openshield-spring-boot-starter`)
+
+#### 1. Add Repository & Dependency (`pom.xml`)
+
+```xml
+<repositories>
+    <repository>
+        <id>github-openshield</id>
+        <url>https://maven.pkg.github.com/oraziospada17/open-shield</url>
+    </repository>
+</repositories>
+
+<dependency>
+    <groupId>io.openshield</groupId>
+    <artifactId>openshield-spring-boot-starter</artifactId>
+    <version>0.4.1</version>
+</dependency>
+```
+
+*(Air-gapped / zero-token builds can also vendor the signed JARs directly from [GitHub Releases](https://github.com/oraziospada17/open-shield/releases) — see [PUBLISHING.md](./PUBLISHING.md).)*
+
+#### 2. Configure (`application.yml`)
+
+```yaml
+openshield:
+  enabled: true
+  mode: ${OPENSHIELD_MODE:observe} # Start in observe, hot-swap or switch to enforce
+  ip-strategy: rightmost_forwarded_for
+  trusted-roles:
+    - ROLE_DOCTOR
+    - ROLE_ADMIN
+  trusted-quota-behavior: revoke_session_and_alert
+  exfiltration:
+    enabled: true
+    window-seconds: 60
+    max-distinct-resources: 35
+    patterns:
+      - category: customer-record
+        path-regex: "^/api/v1/customers/([0-9a-fA-F-]{36})(?:/|$)"
+  browser:
+    block-offensive-scanners: true
+  ai:
+    max-actor-daily-micros: 2500000    # 2.50 EUR/USD per user/day
+    max-global-daily-micros: 15000000  # 15.00 EUR/USD global daily kill-switch
+```
+
+---
+
+### B. Next.js 15 & 16 App Router (`@openshield/nextjs`)
 
 ```bash
-# Java 21+ (Core + Spring Boot 3.x / 4.x Starter)
-mvn -B -ntp -s settings-maven-central.xml clean install
+# From npm
+npm install @openshield/nextjs
 
-# TypeScript / Next.js 15 & 16
-cd packages/nextjs && npm test && npm run build
+# Or directly from GitHub Releases (zero auth required)
+npm install https://github.com/oraziospada17/open-shield/releases/download/v0.4.1/openshield-nextjs-0.4.1.tgz
 ```
+
+```ts
+// src/proxy.ts
+import { createControlPlaneManager, createNextShield } from "@openshield/nextjs";
+import { NextResponse, type NextRequest } from "next/server";
+
+const shield = createNextShield({
+  mode: process.env.OPENSHIELD_MODE === "observe" ? "observe" : "enforce",
+  browser: { blockOffensiveScanners: true },
+});
+
+export const controlPlane = createControlPlaneManager({ engine: shield.engine });
+export const proxy = shield.wrapProxy(async (_req: NextRequest) => NextResponse.next());
+```
+
+---
+
+## Repository Modules
+
+- [`openshield-core`](./openshield-core): Pure Java 21+ zero-dependency decision engine, sliding-window & Token-Bucket stores, DLP tracker, `FormShield`, `AiPromptShield`, `AiWalletShield`, and `ControlPlaneManager`.
+- [`openshield-spring-boot-starter`](./openshield-spring-boot-starter): Auto-configured servlet filter (`OpenShieldFilter`), Spring Security role-aware quota & DLP interceptor (`OpenShieldQuotaInterceptor`), `@ShieldQuota` / `@ShieldProtectedResource` annotations, and RFC 7807 `application/problem+json` responses.
+- [`packages/nextjs`](./packages/nextjs): Zero-dependency ESM TypeScript SDK (`@openshield/nextjs`) for Next.js App Router, Edge, and Node.js runtimes.
+
+---
+
+## Build & Verify Locally
+
+```bash
+# Java 21+ (Core + Spring Boot Starter + Sources + Javadoc)
+mvn -B -ntp -Prelease clean verify
+
+# TypeScript / Next.js SDK
+cd packages/nextjs
+npm install
+npm test
+npm run build
+```
+
+---
+
+## Open-Core Licensing & Commercial Control Plane
+
+- **Open-Core Data Plane SDKs (`openshield-core`, `openshield-spring-boot-starter`, `@openshield/nextjs`)**: Licensed under the permissive **[Apache License 2.0](./LICENSE)** — safe to embed in commercial SaaS, healthcare, fintech, and enterprise applications with zero runtime lock-in.
+- **OpenShield Commercial Control Plane & Enterprise Governance**: Multi-service centralized dashboard, cross-instance ban synchronization, managed webhook alerting, and custom DPO/ISO 27001 compliance packs. For B2B licensing, architecture consulting, or enterprise onboarding, see [PUBLISHING.md](./PUBLISHING.md) or contact **Orazio Spada** (`orazio.spada.92@gmail.com`).

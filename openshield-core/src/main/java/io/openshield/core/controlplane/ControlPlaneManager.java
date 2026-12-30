@@ -256,7 +256,7 @@ public final class ControlPlaneManager {
         FormShield formSandbox = new FormShield("selftest-hmac-seed", 1_200L, 60_000L, true, clock);
         String issuedToken = formSandbox.issueTimestampToken();
         FormVerdict fastBot = formSandbox.verifySubmission("", issuedToken);
-        BrowserSignalInspector browserSandbox = new BrowserSignalInspector(Set.of("https://med-flow.it"), null);
+        BrowserSignalInspector browserSandbox = new BrowserSignalInspector(Set.of("https://app.example.com"), null);
         boolean scannerCaught = browserSandbox.isOffensiveScannerUserAgent("Mozilla/5.0 (sqlmap/1.8)");
         boolean csrfCaught = browserSandbox.isDisallowedCrossSiteMutation("POST", "cross-site", "https://evil.example");
         boolean p3Ok = !fastBot.humanLikely() && fastBot.violation() == FormViolation.SUBMITTED_TOO_FAST

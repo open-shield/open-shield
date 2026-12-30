@@ -1,0 +1,78 @@
+name: Release OpenShield SDKs
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  release:
+    name: Publish Maven, npm & Signed GitHub Release Artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java 21 (GitHub Packages Maven Auth)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          server-id: github
+          server-username: ${{ github.actor }}
+          server-password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Node.js 22 (npmjs.org Registry Auth)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+          cache-dependency-path: packages/nextjs/package-lock.json
+
+      - name: Deploy Java SDKs (Core + Spring Boot Starter) to GitHub Packages
+        run: |
+          mvn -B -ntp -Prelease clean deploy
+          mkdir -p dist-release
+          cp openshield-core/target/openshield-core-*.jar dist-release/
+          cp openshield-spring-boot-starter/target/openshield-spring-boot-starter-*.jar dist-release/
+
+      - name: Build, Pack & Publish @openshield/nextjs
+        working-directory: packages/nextjs
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm ci
+          npm test
+          npm run build
+          TARBALL=$(npm pack --silent | tail -n 1)
+          cp "$TARBALL" ../../dist-release/
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "Publishing @openshield/nextjs to public npm registry with SLSA provenance..."
+            npm publish --provenance --access public
+          else
+            echo "::notice title=NPM_TOKEN not configured yet::Skipping npmjs.org registry upload. Configure NPM_TOKEN in GitHub Repository Secrets to auto-publish @openshield/nextjs on npmjs.com. The installable tarball ($TARBALL) is attached to the GitHub Release."
+          fi
+
+      - name: Generate SHA-256 Checksums & Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist-release
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+              gh release upload "${GITHUB_REF_NAME}" * --clobber
+            else
+              gh release create "${GITHUB_REF_NAME}" * \
+                --title "OpenShield ${GITHUB_REF_NAME}" \
+                --generate-notes
+            fi
+          fi

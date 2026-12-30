@@ -51,7 +51,7 @@ class Modules3And4Test {
     @Test
     void browserSignalInspectorCatchesOffensiveScannersAndCrossSiteMutations() {
         BrowserSignalInspector inspector = new BrowserSignalInspector(
-                Set.of("https://med-flow.it"),
+                Set.of("https://app.example.com"),
                 List.of()
         );
 
@@ -60,7 +60,7 @@ class Modules3And4Test {
         assertFalse(inspector.isOffensiveScannerUserAgent("Mozilla/5.0 Chrome/134.0 Safari/537.36"));
 
         // Allowed cross-site origin passes; unknown evil origin blocked
-        assertFalse(inspector.isDisallowedCrossSiteMutation("POST", "cross-site", "https://med-flow.it"));
+        assertFalse(inspector.isDisallowedCrossSiteMutation("POST", "cross-site", "https://app.example.com"));
         assertTrue(inspector.isDisallowedCrossSiteMutation("POST", "cross-site", "https://csrf-attacker.example"));
         assertFalse(inspector.isDisallowedCrossSiteMutation("GET", "cross-site", "https://csrf-attacker.example"));
     }

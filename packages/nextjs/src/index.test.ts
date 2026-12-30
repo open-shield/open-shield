@@ -33,7 +33,7 @@ describe("@openshield/nextjs", () => {
 
     // 1. Scanner hits /.env while forging leftmost X-Forwarded-For
     const trapRes = await wrapped(
-      new Request("https://med-flow.it/.env?secret=abc\r\ninject", {
+      new Request("https://app.example.com/.env?secret=abc\r\ninject", {
         headers: { "x-forwarded-for": "1.1.1.1, 203.0.113.50" },
       }),
     );
@@ -46,7 +46,7 @@ describe("@openshield/nextjs", () => {
     // 2. Same peer IP rotates forged X-Forwarded-For and hits a valid public route -> still blocked!
     now += 5_000;
     const followUp = await wrapped(
-      new Request("https://med-flow.it/search", {
+      new Request("https://app.example.com/search", {
         headers: { "x-forwarded-for": "8.8.8.8, 203.0.113.50" },
       }),
     );
@@ -72,7 +72,7 @@ describe("@openshield/nextjs", () => {
     const okHandler = shield.wrapProxy(async () => new Response("ok", { status: 200 }));
     for (let i = 0; i < 10; i++) {
       const res = await okHandler(
-        new Request("https://med-flow.it/search", { headers: { "x-forwarded-for": "198.51.100.9" } }),
+        new Request("https://app.example.com/search", { headers: { "x-forwarded-for": "198.51.100.9" } }),
       );
       expect(res.status).toBe(200);
     }
@@ -82,14 +82,14 @@ describe("@openshield/nextjs", () => {
     expect(
       (
         await okHandler(
-          new Request("https://med-flow.it/search", { headers: { "x-forwarded-for": "198.51.100.9" } }),
+          new Request("https://app.example.com/search", { headers: { "x-forwarded-for": "198.51.100.9" } }),
         )
       ).status,
     ).toBe(200);
     expect(
       (
         await okHandler(
-          new Request("https://med-flow.it/search", { headers: { "x-forwarded-for": "198.51.100.9" } }),
+          new Request("https://app.example.com/search", { headers: { "x-forwarded-for": "198.51.100.9" } }),
         )
       ).status,
     ).toBe(429);
@@ -99,11 +99,11 @@ describe("@openshield/nextjs", () => {
     const notFoundHandler = shield.wrapProxy(async () => new Response("missing", { status: 404 }));
     for (let i = 0; i < 4; i++) {
       await notFoundHandler(
-        new Request(`https://med-flow.it/doctor/${i}`, { headers: { "x-forwarded-for": "198.51.100.20" } }),
+        new Request(`https://app.example.com/profiles/${i}`, { headers: { "x-forwarded-for": "198.51.100.20" } }),
       );
     }
     const strike1 = await okHandler(
-      new Request("https://med-flow.it/search", { headers: { "x-forwarded-for": "198.51.100.20" } }),
+      new Request("https://app.example.com/search", { headers: { "x-forwarded-for": "198.51.100.20" } }),
     );
     expect(strike1.status).toBe(403);
     expect(strike1.headers.get("Retry-After")).toBe("60");
@@ -111,11 +111,11 @@ describe("@openshield/nextjs", () => {
     now += 61_000;
     for (let i = 0; i < 4; i++) {
       await notFoundHandler(
-        new Request(`https://med-flow.it/doctor/b${i}`, { headers: { "x-forwarded-for": "198.51.100.20" } }),
+        new Request(`https://app.example.com/profiles/b${i}`, { headers: { "x-forwarded-for": "198.51.100.20" } }),
       );
     }
     const strike2 = await okHandler(
-      new Request("https://med-flow.it/search", { headers: { "x-forwarded-for": "198.51.100.20" } }),
+      new Request("https://app.example.com/search", { headers: { "x-forwarded-for": "198.51.100.20" } }),
     );
     expect(strike2.status).toBe(403);
     expect(strike2.headers.get("Retry-After")).toBe("240");
@@ -124,12 +124,12 @@ describe("@openshield/nextjs", () => {
   it("supports observe mode, negative lookup cache-miss armor, per-IP CSP guard, and hardened headers", async () => {
     const observeShield = createNextShield({ mode: "observe", onEvent: () => {} });
     const observeProxy = observeShield.wrapProxy(async () => new Response("ok", { status: 200 }));
-    const res = await observeProxy(new Request("https://med-flow.it/%252e%252e/secret"));
+    const res = await observeProxy(new Request("https://app.example.com/%252e%252e/secret"));
     expect(res.status).toBe(200);
     expect(res.headers.get(HEADER_SHIELD_OBSERVED)).toBe("PATH_TRAVERSAL");
 
     const passwdRes = await observeProxy(
-      new Request("https://med-flow.it/%2e%2e/etc/passwd", {
+      new Request("https://app.example.com/%2e%2e/etc/passwd", {
         headers: { "x-forwarded-for": "198.51.100.51" },
       }),
     );
@@ -167,13 +167,13 @@ describe("@openshield/nextjs", () => {
 
     // Per-IP CSP report guard isolates spammer IP from legitimate user IP
     const cspGuard = createCspReportGuard({ maxReportsPerIpPerMinute: 2, maxGlobalReportsPerMinute: 10 });
-    const spamReq = () => new Request("https://med-flow.it/api/csp-report", { headers: { "x-forwarded-for": "192.0.2.99" } });
+    const spamReq = () => new Request("https://app.example.com/api/csp-report", { headers: { "x-forwarded-for": "192.0.2.99" } });
     expect(cspGuard.shouldAcceptReport(spamReq())).toBe(true);
     expect(cspGuard.shouldAcceptReport(spamReq())).toBe(true);
     expect(cspGuard.shouldAcceptReport(spamReq())).toBe(false);
     expect(
       cspGuard.shouldAcceptReport(
-        new Request("https://med-flow.it/api/csp-report", { headers: { "x-forwarded-for": "198.51.100.5" } }),
+        new Request("https://app.example.com/api/csp-report", { headers: { "x-forwarded-for": "198.51.100.5" } }),
       ),
     ).toBe(true);
 
@@ -324,7 +324,7 @@ describe("@openshield/nextjs", () => {
     const scannerShield = createNextShield({ onEvent: () => {} });
     const scannerProxy = scannerShield.wrapProxy(async () => new Response("ok", { status: 200 }));
     const scannerRes = await scannerProxy(
-      new Request("https://med-flow.it/search", {
+      new Request("https://app.example.com/search", {
         headers: {
           "x-forwarded-for": "198.51.100.144",
           "user-agent": "Mozilla/5.0 (nuclei/3.2.0)",
@@ -338,7 +338,7 @@ describe("@openshield/nextjs", () => {
       isDisallowedCrossSiteMutation(
         "POST",
         new Headers({ "sec-fetch-site": "cross-site", origin: "https://evil.example" }),
-        ["https://med-flow.it"],
+        ["https://app.example.com"],
       ),
     ).toBe(true);
 

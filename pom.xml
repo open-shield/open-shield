@@ -10,7 +10,39 @@
     <packaging>pom</packaging>
 
     <name>OpenShield Parent</name>
-    <description>Plug-and-play runtime application security shield for modern web portals and SaaS.</description>
+    <description>Plug-and-play zero-latency runtime application security shield and GDPR/AI Control Plane for modern SaaS and APIs.</description>
+    <url>https://github.com/oraziospada17/open-shield</url>
+
+    <licenses>
+        <license>
+            <name>Apache License, Version 2.0</name>
+            <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
+    <developers>
+        <developer>
+            <id>oraziospada17</id>
+            <name>Orazio Spada</name>
+            <email>orazio.spada.92@gmail.com</email>
+            <url>https://github.com/oraziospada17</url>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:https://github.com/oraziospada17/open-shield.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/oraziospada17/open-shield.git</developerConnection>
+        <url>https://github.com/oraziospada17/open-shield</url>
+    </scm>
+
+    <distributionManagement>
+        <repository>
+            <id>github</id>
+            <name>GitHub Packages — OpenShield Maven Registry</name>
+            <url>https://maven.pkg.github.com/oraziospada17/open-shield</url>
+        </repository>
+    </distributionManagement>
 
     <modules>
         <module>openshield-core</module>
@@ -19,7 +51,7 @@
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <!-- Compile to Java 21 LTS bytecode so both Java 21 and Java 25 apps can consume the library. -->
+        <!-- Compile to Java 21 LTS bytecode so Java 21 through Java 25+ apps can consume the library. -->
         <maven.compiler.release>21</maven.compiler.release>
         <spring-boot.version>4.1.1</spring-boot.version>
         <junit.version>5.11.4</junit.version>
@@ -60,7 +92,55 @@
                     <artifactId>maven-surefire-plugin</artifactId>
                     <version>3.5.2</version>
                 </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-source-plugin</artifactId>
+                    <version>3.3.1</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-javadoc-plugin</artifactId>
+                    <version>3.11.2</version>
+                    <configuration>
+                        <doclint>none</doclint>
+                        <quiet>true</quiet>
+                    </configuration>
+                </plugin>
             </plugins>
         </pluginManagement>
     </build>
+
+    <profiles>
+        <profile>
+            <id>release</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-source-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>attach-sources</id>
+                                <goals>
+                                    <goal>jar-no-fork</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-javadoc-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>attach-javadocs</id>
+                                <goals>
+                                    <goal>jar</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

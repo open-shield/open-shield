@@ -4,12 +4,16 @@ target/
 *.war
 *.ear
 *.log
+*.tgz
 .idea/
 *.iml
 .vscode/
 .DS_Store
 Thumbs.db
 node_modules/
+packages/*/node_modules/
 dist/
+packages/*/dist/
+.vitest-cache/
 .env
 .env.*
