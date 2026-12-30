@@ -184,4 +184,56 @@ describe("@openshield/nextjs", () => {
       "form-action 'self' https://accounts.google.com",
     );
   });
+
+  it("enforces Token-Bucket route costs on bots while guaranteeing 0 blocks on TRUSTED doctors", () => {
+    let now = 1_700_000_000_000;
+    const events: SecurityEvent[] = [];
+    const shield = createNextShield({
+      clock: () => now,
+      onEvent: (e) => events.push(e),
+      quotas: {
+        trustedQuotaBehavior: "alert_only",
+        standard: { capacity: 50, refillPerSecond: 1 },
+        trusted: { capacity: 30, refillPerSecond: 1 },
+        routes: [{ name: "heavy-booking", method: "POST", pathPrefix: "/api/booking", cost: 30 }],
+      },
+    });
+
+    // Hospital shared Wi-Fi gets quarantined by a scanner
+    expect(shield.engine.evaluateRequest("GET", "/.env", "203.0.113.10").allowed).toBe(false);
+
+    // Standard user on that Wi-Fi is blocked, whereas TRUSTED doctor on same Wi-Fi is allowed!
+    expect(
+      shield.engine.evaluatePostAuthQuota("GET", "/dashboard", "203.0.113.10", "pat-1", "STANDARD")
+        .decision.allowed,
+    ).toBe(false);
+    expect(
+      shield.engine.evaluatePostAuthQuota("GET", "/doctor/dashboard", "203.0.113.10", "doc-1", "TRUSTED")
+        .decision.allowed,
+    ).toBe(true);
+
+    // Standard user on clean IP gets throttled on 2nd cost=30 booking call (50 -> 20 -> 429)
+    expect(
+      shield.engine.evaluatePostAuthQuota("POST", "/api/booking", "198.51.100.80", "pat-2", "STANDARD")
+        .decision.allowed,
+    ).toBe(true);
+    const throttled = shield.engine.evaluatePostAuthQuota(
+      "POST",
+      "/api/booking",
+      "198.51.100.80",
+      "pat-2",
+      "STANDARD",
+    );
+    expect(throttled.decision.allowed).toBe(false);
+    expect(throttled.decision.reason).toBe("COST_QUOTA_EXCEEDED");
+
+    // TRUSTED doctor calling 5x cost=30 is NEVER blocked, emits TRUSTED_ACTOR_ANOMALY telemetry
+    for (let i = 0; i < 5; i++) {
+      expect(
+        shield.engine.evaluatePostAuthQuota("POST", "/api/booking", "203.0.113.10", "doc-1", "TRUSTED")
+          .decision.allowed,
+      ).toBe(true);
+    }
+    expect(events.some((e) => e.type === "TRUSTED_ACTOR_ANOMALY" && !e.enforced)).toBe(true);
+  });
 });

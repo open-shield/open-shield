@@ -4,23 +4,24 @@ import io.openshield.core.ShieldEngine;
 import io.openshield.core.telemetry.SecurityEventSink;
 import jakarta.servlet.DispatcherType;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
+import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 import java.time.Clock;
 import java.util.EnumSet;
 
 /**
- * Zero-code Spring Boot Auto-Configuration for OpenShield.
- * <p>
- * Registers {@link OpenShieldFilter} ahead of Spring Security ({@code HIGHEST_PRECEDENCE + 20})
- * so quarantined IPs, honeypot scanners, and pre-auth bursts are dropped before expensive
- * JWT signature verification or database queries run.
+ * Zero-code Spring Boot Auto-Configuration for OpenShield (Modules 1 &amp; 2).
  */
 @AutoConfiguration
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
@@ -28,9 +29,6 @@ import java.util.EnumSet;
 @EnableConfigurationProperties(OpenShieldProperties.class)
 public class OpenShieldAutoConfiguration {
 
-    /**
-     * Runs right after container/CORS forwarding filters, well before Spring Security (-100).
-     */
     public static final int FILTER_ORDER = Ordered.HIGHEST_PRECEDENCE + 20;
 
     @Bean
@@ -43,6 +41,12 @@ public class OpenShieldAutoConfiguration {
     @ConditionalOnMissingBean(TrustedClientIpResolver.class)
     public TrustedClientIpResolver openShieldClientIpResolver(OpenShieldProperties properties) {
         return new TrustedClientIpResolver(properties.getIpStrategy());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(VerifiedActorResolver.class)
+    public VerifiedActorResolver openShieldVerifiedActorResolver(OpenShieldProperties properties) {
+        return new VerifiedActorResolver(properties.getTrustedRoles());
     }
 
     @Bean
@@ -66,5 +70,31 @@ public class OpenShieldAutoConfiguration {
         registration.setDispatcherTypes(EnumSet.of(DispatcherType.REQUEST));
         registration.addUrlPatterns("/*");
         return registration;
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(HandlerInterceptor.class)
+    static class OpenShieldWebMvcConfiguration implements WebMvcConfigurer {
+
+        private final ShieldEngine shieldEngine;
+        private final TrustedClientIpResolver ipResolver;
+        private final VerifiedActorResolver actorResolver;
+
+        OpenShieldWebMvcConfiguration(
+                ShieldEngine shieldEngine,
+                TrustedClientIpResolver ipResolver,
+                VerifiedActorResolver actorResolver
+        ) {
+            this.shieldEngine = shieldEngine;
+            this.ipResolver = ipResolver;
+            this.actorResolver = actorResolver;
+        }
+
+        @Override
+        public void addInterceptors(InterceptorRegistry registry) {
+            registry.addInterceptor(new OpenShieldQuotaInterceptor(shieldEngine, ipResolver, actorResolver))
+                    .addPathPatterns("/**")
+                    .order(Ordered.HIGHEST_PRECEDENCE + 20);
+        }
     }
 }

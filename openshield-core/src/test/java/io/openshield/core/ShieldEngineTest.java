@@ -229,4 +229,92 @@ class ShieldEngineTest {
         assertTrue(store.estimatedSize() <= 256,
                 "Store size must remain strictly bounded: actual=" + store.estimatedSize());
     }
+
+    @Test
+    void verifiedTrustedDoctorIsNeverBlockedEvenOnQuarantinedHospitalWifiOrExtremeVolume() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-30T09:00:00Z"));
+        List<SecurityEvent> events = new ArrayList<>();
+        ShieldConfig config = ShieldConfig.builder()
+                .mode(ShieldMode.ENFORCE)
+                .trustedQuotaBehavior(TrustedQuotaBehavior.ALERT_ONLY)
+                .trustedTierQuota(new TierQuotaConfig(30, 1.0)) // Low threshold to prove ALERT_ONLY never blocks
+                .autoQuarantineMaxErrors(3)
+                .build();
+        ShieldEngine engine = new ShieldEngine(config, events::add, clock);
+
+        String sharedHospitalWifiIp = "203.0.113.200";
+
+        // 1. A guest/bot on the hospital Wi-Fi hits /.env -> IP 203.0.113.200 is quarantined for 24h!
+        assertFalse(engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/.env", sharedHospitalWifiIp)).allowed());
+
+        // 2. Anonymous visitor and standard patient on that Wi-Fi are blocked
+        assertFalse(engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/api/v1/public/doctors", sharedHospitalWifiIp)).allowed());
+        ShieldRequestContext patientOnSameWifi = new ShieldRequestContext(
+                "GET", "/api/v1/booking/slots", sharedHospitalWifiIp, "patient-1", ActorTier.STANDARD);
+        assertTrue(engine.evaluatePreAuth(patientOnSameWifi, true).allowed());
+        assertFalse(engine.evaluatePostAuthQuota(patientOnSameWifi).decision().allowed());
+
+        // 3. Verified DOCTOR on the EXACT SAME hospital Wi-Fi is 100% immune!
+        ShieldRequestContext doctorOnSameWifi = ShieldRequestContext.trusted(
+                "GET", "/api/v1/patients", sharedHospitalWifiIp, "doctor-uuid-42");
+        assertTrue(engine.evaluatePreAuth(doctorOnSameWifi, true).allowed());
+        assertTrue(engine.evaluatePostAuthQuota(doctorOnSameWifi).decision().allowed());
+
+        // 4. Doctor hits 20 consecutive 404s (e.g. deleted Drive files) -> NEVER auto-quarantined!
+        for (int i = 0; i < 20; i++) {
+            engine.recordResponseStatus(doctorOnSameWifi, 404);
+        }
+        assertTrue(engine.evaluatePostAuthQuota(doctorOnSameWifi).decision().allowed());
+
+        // 5. Malware hijacks doctor session and fires heavy cost=20 calls -> still NEVER blocks doctor,
+        //    but emits TRUSTED_ACTOR_ANOMALY alert for admin visibility!
+        events.clear();
+        for (int i = 0; i < 5; i++) {
+            ShieldEngine.QuotaDecision q = engine.evaluatePostAuthQuota(doctorOnSameWifi, "bulk-read", 20);
+            assertTrue(q.decision().allowed(), "TRUSTED doctor with ALERT_ONLY must NEVER be blocked");
+        }
+        assertTrue(events.stream().anyMatch(e ->
+                e.type() == SecurityEventType.TRUSTED_ACTOR_ANOMALY && !e.enforced()));
+    }
+
+    @Test
+    void tokenBucketEnforcesVariableRouteCostsAndRefillsSmoothlyOverTime() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-30T10:00:00Z"));
+        ShieldConfig config = ShieldConfig.builder()
+                .mode(ShieldMode.ENFORCE)
+                .routeQuotaRules(List.of(
+                        RouteQuotaRule.isolated("public-lead-form", "POST", "/api/v1/public/doctor-requests", 20, 60, 0.1),
+                        RouteQuotaRule.weighted("booking-create", "POST", "/api/v1/booking/", 50)
+                ))
+                .standardTierQuota(new TierQuotaConfig(100, 1.0))
+                .build();
+        ShieldEngine engine = new ShieldEngine(config, ev -> {
+        }, clock);
+
+        // Public lead form allows 3 bursts (60 / 20 = 3), blocks 4th with 429 Retry-After=200s
+        ShieldRequestContext leadReq = ShieldRequestContext.anonymous(
+                "POST", "/api/v1/public/doctor-requests", "198.51.100.60");
+        assertTrue(engine.evaluatePostAuthQuota(leadReq).decision().allowed());
+        assertTrue(engine.evaluatePostAuthQuota(leadReq).decision().allowed());
+        assertTrue(engine.evaluatePostAuthQuota(leadReq).decision().allowed());
+
+        ShieldEngine.QuotaDecision blockedLead = engine.evaluatePostAuthQuota(leadReq);
+        assertFalse(blockedLead.decision().allowed());
+        assertEquals(BlockReason.COST_QUOTA_EXCEEDED, blockedLead.decision().reason());
+        assertEquals(429, blockedLead.decision().httpStatus());
+        assertEquals(200L, blockedLead.decision().retryAfterSeconds());
+
+        // After 200 seconds (200 * 0.1 = 20 tokens refilled), 1 submission succeeds again
+        clock.advanceSeconds(200);
+        assertTrue(engine.evaluatePostAuthQuota(leadReq).decision().allowed());
+
+        // Weighted route deducts 50 tokens per call from standard patient's 100-token bucket
+        ShieldRequestContext bookingReq = new ShieldRequestContext(
+                "POST", "/api/v1/booking/create-appointment-request", "198.51.100.61", "patient-99", ActorTier.STANDARD);
+        assertEquals(50, engine.evaluatePostAuthQuota(bookingReq).remainingTokens());
+        assertEquals(0, engine.evaluatePostAuthQuota(bookingReq).remainingTokens());
+        assertFalse(engine.evaluatePostAuthQuota(bookingReq).decision().allowed());
+    }
 }

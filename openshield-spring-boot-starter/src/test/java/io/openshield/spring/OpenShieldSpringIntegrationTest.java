@@ -8,6 +8,12 @@ import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.method.HandlerMethod;
+
+import java.lang.reflect.Method;
+import java.security.Principal;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -89,6 +95,63 @@ class OpenShieldSpringIntegrationTest {
 
                     assertTrue(reached[0], "Controller must execute in OBSERVE mode");
                     assertEquals("HONEYPOT_TRAP", res.getHeader(OpenShieldFilter.HEADER_SHIELD_OBSERVED));
+                });
+    }
+
+    @RestController
+    static class SampleAiController {
+        @ShieldQuota(name = "ai-generate", cost = 40)
+        @PostMapping("/api/v1/ai/generate")
+        public String generate() {
+            return "ok";
+        }
+    }
+
+    @Test
+    void shieldQuotaInterceptorThrottlesStandardUsersButNeverBlocksTrustedDoctors() throws Exception {
+        contextRunner
+                .withPropertyValues(
+                        "openshield.mode=enforce",
+                        "openshield.quotas.standard.capacity=60",
+                        "openshield.quotas.standard.refill-per-second=1.0",
+                        "openshield.quotas.trusted.capacity=60",
+                        "openshield.quotas.trusted.refill-per-second=1.0",
+                        "openshield.trusted-quota-behavior=alert_only"
+                )
+                .run(context -> {
+                    ShieldEngine engine = context.getBean(ShieldEngine.class);
+                    TrustedClientIpResolver ipResolver = context.getBean(TrustedClientIpResolver.class);
+                    VerifiedActorResolver actorResolver = context.getBean(VerifiedActorResolver.class);
+                    OpenShieldQuotaInterceptor interceptor =
+                            new OpenShieldQuotaInterceptor(engine, ipResolver, actorResolver);
+
+                    Method method = SampleAiController.class.getMethod("generate");
+                    HandlerMethod handlerMethod = new HandlerMethod(new SampleAiController(), method);
+
+                    // 1. Standard patient user can call cost=40 once (60 -> 20), 2nd call gets 429
+                    Principal patientPrincipal = () -> "patient-uuid-1";
+                    MockHttpServletRequest pReq1 = new MockHttpServletRequest("POST", "/api/v1/ai/generate");
+                    pReq1.setUserPrincipal(patientPrincipal);
+                    MockHttpServletResponse pRes1 = new MockHttpServletResponse();
+                    assertTrue(interceptor.preHandle(pReq1, pRes1, handlerMethod));
+                    assertEquals("20", pRes1.getHeader("X-RateLimit-Remaining"));
+
+                    MockHttpServletRequest pReq2 = new MockHttpServletRequest("POST", "/api/v1/ai/generate");
+                    pReq2.setUserPrincipal(patientPrincipal);
+                    MockHttpServletResponse pRes2 = new MockHttpServletResponse();
+                    assertFalse(interceptor.preHandle(pReq2, pRes2, handlerMethod));
+                    assertEquals(429, pRes2.getStatus());
+                    assertTrue(pRes2.getContentAsString().contains("COST_QUOTA_EXCEEDED"));
+
+                    // 2. Trusted ROLE_DOCTOR is NEVER blocked even after exhausting capacity!
+                    for (int i = 0; i < 5; i++) {
+                        MockHttpServletRequest dReq = new MockHttpServletRequest("POST", "/api/v1/ai/generate");
+                        dReq.setUserPrincipal(() -> "doctor-uuid-7");
+                        dReq.addUserRole("ROLE_DOCTOR");
+                        MockHttpServletResponse dRes = new MockHttpServletResponse();
+                        assertTrue(interceptor.preHandle(dReq, dRes, handlerMethod),
+                                "Verified ROLE_DOCTOR must never be blocked by quota interceptor");
+                    }
                 });
     }
 }

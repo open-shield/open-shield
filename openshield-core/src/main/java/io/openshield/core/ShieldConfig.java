@@ -4,8 +4,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Immutable configuration for {@link ShieldEngine}.
- * Includes production-safe defaults designed for zero false positives on real human users.
+ * Immutable configuration for {@link ShieldEngine} (Modules 1 & 2).
  */
 public record ShieldConfig(
         boolean enabled,
@@ -26,6 +25,12 @@ public record ShieldConfig(
         int autoQuarantineWindowSeconds,
         long autoQuarantineBaseBanSeconds,
         long autoQuarantineMaxBanSeconds,
+        boolean costQuotasEnabled,
+        TrustedQuotaBehavior trustedQuotaBehavior,
+        TierQuotaConfig anonymousTierQuota,
+        TierQuotaConfig standardTierQuota,
+        TierQuotaConfig trustedTierQuota,
+        List<RouteQuotaRule> routeQuotaRules,
         String privacySaltSeed
 ) {
 
@@ -48,7 +53,10 @@ public record ShieldConfig(
             "/actuator/threaddump",
             "/actuator/mappings",
             "/server-status",
-            "/debug/pprof"
+            "/debug/pprof",
+            "/etc/passwd",
+            "/etc/shadow",
+            "/proc/self/environ"
     );
 
     public static final List<String> DEFAULT_HONEYPOT_PREFIXES = List.of(
@@ -77,6 +85,21 @@ public record ShieldConfig(
             "/favicon.ico",
             "/robots.txt"
     );
+
+    public static final TierQuotaConfig DEFAULT_ANONYMOUS_QUOTA = new TierQuotaConfig(60, 1.0);
+    public static final TierQuotaConfig DEFAULT_STANDARD_QUOTA = new TierQuotaConfig(150, 3.0);
+    public static final TierQuotaConfig DEFAULT_TRUSTED_QUOTA = new TierQuotaConfig(4_000, 200.0);
+
+    public TierQuotaConfig quotaForTier(ActorTier tier) {
+        if (tier == null) {
+            return anonymousTierQuota;
+        }
+        return switch (tier) {
+            case ANONYMOUS -> anonymousTierQuota;
+            case STANDARD -> standardTierQuota;
+            case TRUSTED -> trustedTierQuota;
+        };
+    }
 
     public static Builder builder() {
         return new Builder();
@@ -108,6 +131,13 @@ public record ShieldConfig(
         private int autoQuarantineWindowSeconds = 30;
         private long autoQuarantineBaseBanSeconds = 900L;
         private long autoQuarantineMaxBanSeconds = 86_400L;
+
+        private boolean costQuotasEnabled = true;
+        private TrustedQuotaBehavior trustedQuotaBehavior = TrustedQuotaBehavior.ALERT_ONLY;
+        private TierQuotaConfig anonymousTierQuota = DEFAULT_ANONYMOUS_QUOTA;
+        private TierQuotaConfig standardTierQuota = DEFAULT_STANDARD_QUOTA;
+        private TierQuotaConfig trustedTierQuota = DEFAULT_TRUSTED_QUOTA;
+        private List<RouteQuotaRule> routeQuotaRules = List.of();
 
         private String privacySaltSeed = "";
 
@@ -209,6 +239,44 @@ public record ShieldConfig(
             return this;
         }
 
+        public Builder costQuotasEnabled(boolean costQuotasEnabled) {
+            this.costQuotasEnabled = costQuotasEnabled;
+            return this;
+        }
+
+        public Builder trustedQuotaBehavior(TrustedQuotaBehavior behavior) {
+            this.trustedQuotaBehavior = (behavior == null) ? TrustedQuotaBehavior.ALERT_ONLY : behavior;
+            return this;
+        }
+
+        public Builder anonymousTierQuota(TierQuotaConfig quota) {
+            if (quota != null) {
+                this.anonymousTierQuota = quota;
+            }
+            return this;
+        }
+
+        public Builder standardTierQuota(TierQuotaConfig quota) {
+            if (quota != null) {
+                this.standardTierQuota = quota;
+            }
+            return this;
+        }
+
+        public Builder trustedTierQuota(TierQuotaConfig quota) {
+            if (quota != null) {
+                this.trustedTierQuota = quota;
+            }
+            return this;
+        }
+
+        public Builder routeQuotaRules(List<RouteQuotaRule> rules) {
+            if (rules != null) {
+                this.routeQuotaRules = List.copyOf(rules);
+            }
+            return this;
+        }
+
         public Builder privacySaltSeed(String privacySaltSeed) {
             this.privacySaltSeed = (privacySaltSeed == null) ? "" : privacySaltSeed;
             return this;
@@ -235,6 +303,12 @@ public record ShieldConfig(
                     autoQuarantineWindowSeconds,
                     autoQuarantineBaseBanSeconds,
                     effectiveMaxBan,
+                    costQuotasEnabled,
+                    trustedQuotaBehavior,
+                    anonymousTierQuota,
+                    standardTierQuota,
+                    trustedTierQuota,
+                    routeQuotaRules,
                     privacySaltSeed
             );
         }

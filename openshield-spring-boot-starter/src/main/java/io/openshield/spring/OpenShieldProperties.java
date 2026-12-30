@@ -1,7 +1,10 @@
 package io.openshield.spring;
 
+import io.openshield.core.RouteQuotaRule;
 import io.openshield.core.ShieldConfig;
 import io.openshield.core.ShieldMode;
+import io.openshield.core.TierQuotaConfig;
+import io.openshield.core.TrustedQuotaBehavior;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.ArrayList;
@@ -20,11 +23,14 @@ public class OpenShieldProperties {
     private IpResolutionStrategy ipStrategy = IpResolutionStrategy.RIGHTMOST_FORWARDED_FOR;
     private int maxTrackedActors = 50_000;
     private List<String> safeExcludedPaths = new ArrayList<>(ShieldConfig.DEFAULT_SAFE_EXCLUDED_PATHS);
+    private List<String> trustedRoles = new ArrayList<>(List.of("ROLE_DOCTOR", "ROLE_ADMIN"));
+    private TrustedQuotaBehavior trustedQuotaBehavior = TrustedQuotaBehavior.ALERT_ONLY;
     private String privacySaltSeed = "";
 
     private final Honeypot honeypot = new Honeypot();
     private final PreAuthBurst preAuthBurst = new PreAuthBurst();
     private final AutoQuarantine autoQuarantine = new AutoQuarantine();
+    private final Quotas quotas = new Quotas();
 
     public ShieldConfig toShieldConfig() {
         Set<String> mergedExactPaths = new LinkedHashSet<>(ShieldConfig.DEFAULT_HONEYPOT_EXACT_PATHS);
@@ -51,6 +57,25 @@ public class OpenShieldProperties {
                 ? ShieldConfig.DEFAULT_SAFE_EXCLUDED_PATHS
                 : new LinkedHashSet<>(safeExcludedPaths);
 
+        List<RouteQuotaRule> mappedRoutes = new ArrayList<>();
+        if (quotas.getRoutes() != null) {
+            for (RouteRuleProperties r : quotas.getRoutes()) {
+                if (r.getPathPrefix() == null || r.getPathPrefix().isBlank()) {
+                    continue;
+                }
+                TierQuotaConfig dedicated = (r.getDedicatedCapacity() > 0 && r.getDedicatedRefillPerSecond() > 0.0)
+                        ? new TierQuotaConfig(r.getDedicatedCapacity(), r.getDedicatedRefillPerSecond())
+                        : null;
+                mappedRoutes.add(new RouteQuotaRule(
+                        r.getName(),
+                        r.getMethod(),
+                        r.getPathPrefix(),
+                        r.getCost(),
+                        dedicated
+                ));
+            }
+        }
+
         return ShieldConfig.builder()
                 .enabled(enabled)
                 .mode(mode)
@@ -70,6 +95,12 @@ public class OpenShieldProperties {
                 .autoQuarantineWindowSeconds(autoQuarantine.getWindowSeconds())
                 .autoQuarantineBaseBanSeconds(autoQuarantine.getBaseBanSeconds())
                 .autoQuarantineMaxBanSeconds(autoQuarantine.getMaxBanSeconds())
+                .costQuotasEnabled(quotas.isEnabled())
+                .trustedQuotaBehavior(trustedQuotaBehavior)
+                .anonymousTierQuota(quotas.getAnonymous().toConfig())
+                .standardTierQuota(quotas.getStandard().toConfig())
+                .trustedTierQuota(quotas.getTrusted().toConfig())
+                .routeQuotaRules(mappedRoutes)
                 .build();
     }
 
@@ -113,6 +144,22 @@ public class OpenShieldProperties {
         this.safeExcludedPaths = safeExcludedPaths;
     }
 
+    public List<String> getTrustedRoles() {
+        return trustedRoles;
+    }
+
+    public void setTrustedRoles(List<String> trustedRoles) {
+        this.trustedRoles = trustedRoles;
+    }
+
+    public TrustedQuotaBehavior getTrustedQuotaBehavior() {
+        return trustedQuotaBehavior;
+    }
+
+    public void setTrustedQuotaBehavior(TrustedQuotaBehavior trustedQuotaBehavior) {
+        this.trustedQuotaBehavior = trustedQuotaBehavior;
+    }
+
     public String getPrivacySaltSeed() {
         return privacySaltSeed;
     }
@@ -131,6 +178,10 @@ public class OpenShieldProperties {
 
     public AutoQuarantine getAutoQuarantine() {
         return autoQuarantine;
+    }
+
+    public Quotas getQuotas() {
+        return quotas;
     }
 
     public static class Honeypot {
@@ -256,6 +307,133 @@ public class OpenShieldProperties {
 
         public void setMaxBanSeconds(long maxBanSeconds) {
             this.maxBanSeconds = maxBanSeconds;
+        }
+    }
+
+    public static class Quotas {
+        private boolean enabled = true;
+        private final TierBucketProperties anonymous = new TierBucketProperties(60, 1.0);
+        private final TierBucketProperties standard = new TierBucketProperties(150, 3.0);
+        private final TierBucketProperties trusted = new TierBucketProperties(4_000, 200.0);
+        private List<RouteRuleProperties> routes = new ArrayList<>();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public TierBucketProperties getAnonymous() {
+            return anonymous;
+        }
+
+        public TierBucketProperties getStandard() {
+            return standard;
+        }
+
+        public TierBucketProperties getTrusted() {
+            return trusted;
+        }
+
+        public List<RouteRuleProperties> getRoutes() {
+            return routes;
+        }
+
+        public void setRoutes(List<RouteRuleProperties> routes) {
+            this.routes = routes;
+        }
+    }
+
+    public static class TierBucketProperties {
+        private int capacity;
+        private double refillPerSecond;
+
+        public TierBucketProperties() {
+            this(60, 1.0);
+        }
+
+        public TierBucketProperties(int capacity, double refillPerSecond) {
+            this.capacity = capacity;
+            this.refillPerSecond = refillPerSecond;
+        }
+
+        public TierQuotaConfig toConfig() {
+            return new TierQuotaConfig(capacity, refillPerSecond);
+        }
+
+        public int getCapacity() {
+            return capacity;
+        }
+
+        public void setCapacity(int capacity) {
+            this.capacity = capacity;
+        }
+
+        public double getRefillPerSecond() {
+            return refillPerSecond;
+        }
+
+        public void setRefillPerSecond(double refillPerSecond) {
+            this.refillPerSecond = refillPerSecond;
+        }
+    }
+
+    public static class RouteRuleProperties {
+        private String name = "route";
+        private String method = "*";
+        private String pathPrefix = "";
+        private int cost = 1;
+        private int dedicatedCapacity = 0;
+        private double dedicatedRefillPerSecond = 0.0;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(String name) {
+            this.name = name;
+        }
+
+        public String getMethod() {
+            return method;
+        }
+
+        public void setMethod(String method) {
+            this.method = method;
+        }
+
+        public String getPathPrefix() {
+            return pathPrefix;
+        }
+
+        public void setPathPrefix(String pathPrefix) {
+            this.pathPrefix = pathPrefix;
+        }
+
+        public int getCost() {
+            return cost;
+        }
+
+        public void setCost(int cost) {
+            this.cost = cost;
+        }
+
+        public int getDedicatedCapacity() {
+            return dedicatedCapacity;
+        }
+
+        public void setDedicatedCapacity(int dedicatedCapacity) {
+            this.dedicatedCapacity = dedicatedCapacity;
+        }
+
+        public double getDedicatedRefillPerSecond() {
+            return dedicatedRefillPerSecond;
+        }
+
+        public void setDedicatedRefillPerSecond(double dedicatedRefillPerSecond) {
+            this.dedicatedRefillPerSecond = dedicatedRefillPerSecond;
         }
     }
 }

@@ -1,12 +1,17 @@
 import type {
+  ActorTier,
   BlockReason,
   IpResolutionStrategy,
   NextShieldOptions,
+  QuotaDecision,
+  RouteQuotaRule,
   SecurityEvent,
   SecurityEventType,
   ShieldDecision,
   ShieldMetricsSnapshot,
   ShieldMode,
+  TierQuotaConfig,
+  TrustedQuotaBehavior,
 } from "./types.js";
 import { PrivacyIpHasher, sanitizePathForTelemetry } from "./privacy.js";
 
@@ -68,10 +73,6 @@ interface ExpiringEntry<V> {
   expiresAt: number;
 }
 
-/**
- * Bounded Map with TTL eviction (insertion-ordered O(1) oldest shedding)
- * preventing Node/Edge heap exhaustion under million-IP spoofed floods.
- */
 export class BoundedTtlStore<V> {
   private readonly map = new Map<string, ExpiringEntry<V>>();
   private readonly maxEntries: number;
@@ -210,6 +211,78 @@ export class SlidingWindowCounter {
   }
 }
 
+interface BucketState {
+  tokens: number;
+  lastRefillMillis: number;
+}
+
+export class TokenBucketStore {
+  private readonly store: BoundedTtlStore<BucketState>;
+
+  constructor(maxTrackedBuckets: number) {
+    this.store = new BoundedTtlStore(maxTrackedBuckets);
+  }
+
+  tryConsume(
+    bucketKey: string,
+    capacity: number,
+    refillPerSecond: number,
+    cost: number,
+    nowMillis: number,
+  ): {
+    allowed: boolean;
+    remainingTokens: number;
+    limitCapacity: number;
+    retryAfterSeconds: number;
+  } {
+    const effectiveCapacity = Math.max(1, capacity);
+    const effectiveRefill = Math.max(0.001, refillPerSecond);
+    const effectiveCost = Math.max(1, Math.min(cost, effectiveCapacity));
+    const fullRecoveryMillis = Math.max(
+      60_000,
+      Math.ceil((effectiveCapacity / effectiveRefill) * 1500),
+    );
+
+    const existing = this.store.get(bucketKey, nowMillis);
+    let available = effectiveCapacity;
+    if (existing) {
+      const elapsedSec = Math.max(0, (nowMillis - existing.lastRefillMillis) / 1000);
+      available = Math.min(effectiveCapacity, existing.tokens + elapsedSec * effectiveRefill);
+    }
+
+    if (available < effectiveCost) {
+      const deficit = effectiveCost - available;
+      const retryAfterSeconds = Math.max(1, Math.ceil(deficit / effectiveRefill));
+      this.store.set(
+        bucketKey,
+        { tokens: available, lastRefillMillis: nowMillis },
+        nowMillis + fullRecoveryMillis,
+        nowMillis,
+      );
+      return {
+        allowed: false,
+        remainingTokens: Math.floor(Math.max(0, available)),
+        limitCapacity: effectiveCapacity,
+        retryAfterSeconds,
+      };
+    }
+
+    const nextTokens = available - effectiveCost;
+    this.store.set(
+      bucketKey,
+      { tokens: nextTokens, lastRefillMillis: nowMillis },
+      nowMillis + fullRecoveryMillis,
+      nowMillis,
+    );
+    return {
+      allowed: true,
+      remainingTokens: Math.floor(nextTokens),
+      limitCapacity: effectiveCapacity,
+      retryAfterSeconds: 0,
+    };
+  }
+}
+
 function percentDecodeSafe(input: string): string | null {
   if (!input.includes("%")) return input;
   let out = "";
@@ -310,9 +383,15 @@ export class ShieldEngine {
   private readonly autoQuarantineBaseBanSec: number;
   private readonly autoQuarantineMaxBanSec: number;
 
+  private readonly costQuotasEnabled: boolean;
+  private readonly trustedQuotaBehavior: TrustedQuotaBehavior;
+  private readonly tierQuotas: Record<ActorTier, TierQuotaConfig>;
+  private readonly routeRules: readonly RouteQuotaRule[];
+
   private readonly quarantines: BoundedTtlStore<QuarantineEntry>;
   private readonly burstCounter: SlidingWindowCounter;
   private readonly errorCounter: SlidingWindowCounter;
+  private readonly tokenBuckets: TokenBucketStore;
 
   private totalEvaluated = 0;
   private totalFlagged = 0;
@@ -323,6 +402,8 @@ export class ShieldEngine {
     PATH_TRAVERSAL: 0,
     PRE_AUTH_BURST: 0,
     ENUMERATION_THRESHOLD: 0,
+    COST_QUOTA_EXCEEDED: 0,
+    TRUSTED_ANOMALY_OBSERVED: 0,
   };
   private readonly recentEvents: SecurityEvent[] = [];
 
@@ -373,12 +454,27 @@ export class ShieldEngine {
       options.autoQuarantine?.maxBanSeconds ?? 86_400,
     );
 
+    this.costQuotasEnabled = options.quotas?.enabled ?? true;
+    this.trustedQuotaBehavior = options.quotas?.trustedQuotaBehavior ?? "alert_only";
+    this.tierQuotas = {
+      ANONYMOUS: options.quotas?.anonymous ?? { capacity: 60, refillPerSecond: 1.0 },
+      STANDARD: options.quotas?.standard ?? { capacity: 150, refillPerSecond: 3.0 },
+      TRUSTED: options.quotas?.trusted ?? { capacity: 4_000, refillPerSecond: 200.0 },
+    };
+    this.routeRules = options.quotas?.routes ?? [];
+
     this.quarantines = new BoundedTtlStore(maxActors);
     this.burstCounter = new SlidingWindowCounter(this.preAuthBurstWindowSec, maxActors);
     this.errorCounter = new SlidingWindowCounter(this.autoQuarantineWindowSec, maxActors);
+    this.tokenBuckets = new TokenBucketStore(maxActors);
   }
 
-  evaluateRequest(method: string, rawPath: string, clientIp: string): ShieldDecision {
+  evaluateRequest(
+    method: string,
+    rawPath: string,
+    clientIp: string,
+    deferIpQuarantineToPostAuth = false,
+  ): ShieldDecision {
     if (!this.enabled) return ALLOW_DECISION;
     const upperMethod = (method || "GET").toUpperCase();
     if (upperMethod === "OPTIONS") return ALLOW_DECISION;
@@ -387,14 +483,14 @@ export class ShieldEngine {
     const now = this.clock();
     const ipKey = `ip:${clientIp || "unknown"}`;
 
-    // 1. Check active quarantine
-    const active = this.quarantines.get(ipKey, now);
-    if (active && active.untilMillis > now) {
-      const remaining = Math.max(1, Math.ceil((active.untilMillis - now) / 1000));
-      return this.makeViolation("QUARANTINED", 403, remaining, active.strikeCount, active.matchedRule);
+    if (!deferIpQuarantineToPostAuth) {
+      const active = this.quarantines.get(ipKey, now);
+      if (active && active.untilMillis > now) {
+        const remaining = Math.max(1, Math.ceil((active.untilMillis - now) / 1000));
+        return this.makeViolation("QUARANTINED", 403, remaining, active.strikeCount, active.matchedRule);
+      }
     }
 
-    // 2. Inspect path traversal & honeypots
     const trap = this.inspectPath(rawPath);
     if (trap) {
       const ban = this.quarantineActor(
@@ -430,7 +526,6 @@ export class ShieldEngine {
       return ALLOW_DECISION;
     }
 
-    // 3. Pre-Auth Sliding-Window Burst Guard
     if (this.preAuthBurstEnabled) {
       const burst = this.burstCounter.tryAcquire(ipKey, this.preAuthBurstMax, 1, now);
       if (!burst.allowed) {
@@ -454,32 +549,167 @@ export class ShieldEngine {
     return ALLOW_DECISION;
   }
 
-  recordResponseStatus(method: string, rawPath: string, clientIp: string, status: number): void {
-    if (!this.enabled || !this.autoQuarantineEnabled) return;
+  evaluatePostAuthQuota(
+    method: string,
+    rawPath: string,
+    clientIp: string,
+    actorId: string | null,
+    tier: ActorTier = actorId ? "STANDARD" : "ANONYMOUS",
+    explicitCostOverride = 0,
+  ): QuotaDecision {
+    if (!this.enabled || (method || "GET").toUpperCase() === "OPTIONS") {
+      return { decision: ALLOW_DECISION, limitCapacity: 0, remainingTokens: 0 };
+    }
+
+    const now = this.clock();
+    const ipKey = `ip:${clientIp || "unknown"}`;
+
+    // Verified TRUSTED actors (e.g. doctors/admins) bypass shared-IP NAT quarantines!
+    if (tier !== "TRUSTED") {
+      const activeIp = this.quarantines.get(ipKey, now);
+      const activeUsr = actorId ? this.quarantines.get(`usr:${actorId}`, now) : undefined;
+      const active = (activeIp && activeIp.untilMillis > now)
+        ? activeIp
+        : (activeUsr && activeUsr.untilMillis > now ? activeUsr : undefined);
+      if (active) {
+        const remaining = Math.max(1, Math.ceil((active.untilMillis - now) / 1000));
+        return {
+          decision: this.makeViolation("QUARANTINED", 403, remaining, active.strikeCount, active.matchedRule),
+          limitCapacity: 0,
+          remainingTokens: 0,
+        };
+      }
+    }
+
+    if (!this.costQuotasEnabled || this.isSafeExcluded(rawPath)) {
+      return { decision: ALLOW_DECISION, limitCapacity: 0, remainingTokens: 0 };
+    }
+
+    const actorBaseKey = actorId ? `usr:${actorId}` : ipKey;
+    const upperMethod = (method || "GET").toUpperCase();
+    const matchedRoute = this.findRouteRule(upperMethod, rawPath);
+    const cost = explicitCostOverride > 0 ? explicitCostOverride : (matchedRoute?.cost ?? 1);
+
+    if (matchedRoute?.dedicatedBucket && tier !== "TRUSTED") {
+      const dedicated = matchedRoute.dedicatedBucket;
+      const res = this.tokenBuckets.tryConsume(
+        `route:${matchedRoute.name}:${actorBaseKey}`,
+        dedicated.capacity,
+        dedicated.refillPerSecond,
+        cost,
+        now,
+      );
+      if (!res.allowed) {
+        const rule = `dedicated-quota:${matchedRoute.name}(cost=${cost})`;
+        const decision = this.makeViolation("COST_QUOTA_EXCEEDED", 429, res.retryAfterSeconds, 1, rule);
+        this.emit(
+          "COST_QUOTA_EXCEEDED",
+          "COST_QUOTA_EXCEEDED",
+          upperMethod,
+          rawPath,
+          actorId ? `${clientIp}|${actorId}` : clientIp,
+          1,
+          res.retryAfterSeconds,
+          rule,
+          now,
+        );
+        return { decision, limitCapacity: res.limitCapacity, remainingTokens: res.remainingTokens };
+      }
+    }
+
+    const tierQuota = this.tierQuotas[tier];
+    const tierRes = this.tokenBuckets.tryConsume(
+      `tier:${tier}:${actorBaseKey}`,
+      tierQuota.capacity,
+      tierQuota.refillPerSecond,
+      cost,
+      now,
+    );
+
+    if (!tierRes.allowed) {
+      const rule = `tier-quota:${tier.toLowerCase()}:${matchedRoute?.name ?? "default"}(cost=${cost})`;
+      if (tier === "TRUSTED" && this.trustedQuotaBehavior === "alert_only") {
+        this.recordMetrics("TRUSTED_ANOMALY_OBSERVED", false);
+        this.emit(
+          "TRUSTED_ACTOR_ANOMALY",
+          "TRUSTED_ANOMALY_OBSERVED",
+          upperMethod,
+          rawPath,
+          actorId ? `${clientIp}|${actorId}` : clientIp,
+          1,
+          tierRes.retryAfterSeconds,
+          rule,
+          now,
+          false,
+        );
+        return { decision: ALLOW_DECISION, limitCapacity: tierRes.limitCapacity, remainingTokens: 0 };
+      }
+
+      const decision = this.makeViolation("COST_QUOTA_EXCEEDED", 429, tierRes.retryAfterSeconds, 1, rule);
+      this.emit(
+        "COST_QUOTA_EXCEEDED",
+        "COST_QUOTA_EXCEEDED",
+        upperMethod,
+        rawPath,
+        actorId ? `${clientIp}|${actorId}` : clientIp,
+        1,
+        tierRes.retryAfterSeconds,
+        rule,
+        now,
+      );
+      return { decision, limitCapacity: tierRes.limitCapacity, remainingTokens: tierRes.remainingTokens };
+    }
+
+    return {
+      decision: ALLOW_DECISION,
+      limitCapacity: tierRes.limitCapacity,
+      remainingTokens: tierRes.remainingTokens,
+    };
+  }
+
+  recordResponseStatus(
+    method: string,
+    rawPath: string,
+    clientIp: string,
+    status: number,
+    tier: ActorTier = "ANONYMOUS",
+    actorId: string | null = null,
+  ): void {
+    if (!this.enabled || !this.autoQuarantineEnabled || tier === "TRUSTED") return;
     if (status !== 401 && status !== 403 && status !== 404) return;
     if (this.isSafeExcluded(rawPath)) return;
 
     const now = this.clock();
-    const ipKey = `ip:${clientIp || "unknown"}`;
-    const count = this.errorCounter.recordAndEstimate(ipKey, now);
+    const primaryKey = actorId ? `usr:${actorId}` : `ip:${clientIp || "unknown"}`;
+    const count = this.errorCounter.recordAndEstimate(primaryKey, now);
     if (count >= this.autoQuarantineMaxErrors) {
-      this.errorCounter.reset(ipKey);
+      this.errorCounter.reset(primaryKey);
       const rule = `enumeration-errors:${count}/${this.autoQuarantineWindowSec}s`;
       const ban = this.quarantineActor(
-        ipKey,
+        primaryKey,
         "ENUMERATION_THRESHOLD",
         this.autoQuarantineBaseBanSec,
         this.autoQuarantineMaxBanSec,
         rule,
         now,
       );
+      if (actorId) {
+        this.quarantineActor(
+          `ip:${clientIp || "unknown"}`,
+          "ENUMERATION_THRESHOLD",
+          this.autoQuarantineBaseBanSec,
+          this.autoQuarantineMaxBanSec,
+          rule,
+          now,
+        );
+      }
       this.recordMetrics("ENUMERATION_THRESHOLD", this.mode === "enforce");
       this.emit(
         "ENUMERATION_QUARANTINED",
         "ENUMERATION_THRESHOLD",
         (method || "GET").toUpperCase(),
         rawPath,
-        clientIp,
+        actorId ? `${clientIp}|${actorId}` : clientIp,
         ban.strikeCount,
         ban.lastBanSeconds,
         rule,
@@ -507,6 +737,17 @@ export class ShieldEngine {
       countsByReason: { ...this.countsByReason },
       recentEvents: [...this.recentEvents],
     };
+  }
+
+  private findRouteRule(upperMethod: string, rawPath: string): RouteQuotaRule | undefined {
+    const cleanPath = ((rawPath || "/").split("?")[0] ?? "/").toLowerCase();
+    return this.routeRules.find((rule) => {
+      if (rule.method && rule.method !== "*" && rule.method.toUpperCase() !== upperMethod) {
+        return false;
+      }
+      const prefix = (rule.pathPrefix.startsWith("/") ? rule.pathPrefix : `/${rule.pathPrefix}`).toLowerCase();
+      return cleanPath.startsWith(prefix);
+    });
   }
 
   private inspectPath(rawPath: string): { reason: Exclude<BlockReason, "NONE">; rule: string } | null {
@@ -616,18 +857,19 @@ export class ShieldEngine {
     reason: BlockReason,
     method: string,
     rawPath: string,
-    clientIp: string,
+    rawIdentity: string,
     strikeCount: number,
     banDurationSeconds: number,
     matchedRule: string,
     nowMillis: number,
+    enforcedOverride?: boolean,
   ): void {
     const event: SecurityEvent = {
       timestamp: new Date(nowMillis).toISOString(),
       type,
       reason,
-      enforced: this.mode === "enforce",
-      actorHash: this.hasher.anonymize(clientIp, nowMillis),
+      enforced: enforcedOverride ?? (this.mode === "enforce"),
+      actorHash: this.hasher.anonymize(rawIdentity, nowMillis),
       method,
       sanitizedPath: sanitizePathForTelemetry(rawPath),
       strikeCount,

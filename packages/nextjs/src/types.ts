@@ -1,23 +1,44 @@
 export type ShieldMode = "enforce" | "observe";
 
+export type ActorTier = "ANONYMOUS" | "STANDARD" | "TRUSTED";
+
+export type TrustedQuotaBehavior = "alert_only" | "enforce";
+
 export type BlockReason =
   | "NONE"
   | "QUARANTINED"
   | "HONEYPOT_TRAP"
   | "PATH_TRAVERSAL"
   | "PRE_AUTH_BURST"
-  | "ENUMERATION_THRESHOLD";
+  | "ENUMERATION_THRESHOLD"
+  | "COST_QUOTA_EXCEEDED"
+  | "TRUSTED_ANOMALY_OBSERVED";
 
 export type SecurityEventType =
   | "HONEYPOT_TRIGGERED"
   | "PATH_TRAVERSAL_DETECTED"
   | "PRE_AUTH_BURST_EXCEEDED"
-  | "ENUMERATION_QUARANTINED";
+  | "ENUMERATION_QUARANTINED"
+  | "COST_QUOTA_EXCEEDED"
+  | "TRUSTED_ACTOR_ANOMALY";
 
 export type IpResolutionStrategy =
   | "rightmost_forwarded_for"
   | "cloudflare"
   | "direct";
+
+export interface TierQuotaConfig {
+  readonly capacity: number;
+  readonly refillPerSecond: number;
+}
+
+export interface RouteQuotaRule {
+  readonly name: string;
+  readonly method?: string;
+  readonly pathPrefix: string;
+  readonly cost: number;
+  readonly dedicatedBucket?: TierQuotaConfig;
+}
 
 export interface SecurityEvent {
   readonly timestamp: string;
@@ -54,6 +75,12 @@ export interface ShieldDecision {
   readonly matchedRule: string | null;
 }
 
+export interface QuotaDecision {
+  readonly decision: ShieldDecision;
+  readonly limitCapacity: number;
+  readonly remainingTokens: number;
+}
+
 export interface NextShieldOptions {
   readonly enabled?: boolean;
   readonly mode?: ShieldMode;
@@ -81,5 +108,13 @@ export interface NextShieldOptions {
     readonly windowSeconds?: number;
     readonly baseBanSeconds?: number;
     readonly maxBanSeconds?: number;
+  };
+  readonly quotas?: {
+    readonly enabled?: boolean;
+    readonly trustedQuotaBehavior?: TrustedQuotaBehavior;
+    readonly anonymous?: TierQuotaConfig;
+    readonly standard?: TierQuotaConfig;
+    readonly trusted?: TierQuotaConfig;
+    readonly routes?: readonly RouteQuotaRule[];
   };
 }
