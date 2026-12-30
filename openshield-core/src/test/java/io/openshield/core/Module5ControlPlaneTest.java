@@ -5,6 +5,7 @@ import io.openshield.core.controlplane.ComplianceAuditReport;
 import io.openshield.core.controlplane.ControlPlaneManager;
 import io.openshield.core.controlplane.ControlPlaneSyncClient;
 import io.openshield.core.controlplane.DiagnosticSelfTestReport;
+import io.openshield.core.controlplane.RemoteFleetPolicy;
 import io.openshield.core.controlplane.ShieldPostureReport;
 import org.junit.jupiter.api.Test;
 
@@ -109,9 +110,38 @@ class Module5ControlPlaneTest {
         assertTrue(report.markdownDocument().contains("GDPR (EU 2016/679)"));
         assertTrue(report.markdownDocument().contains(report.sha256IntegrityDigest()));
 
-        // 4. HMAC-SHA256 Control Plane signature verification
+        // 4. HMAC-SHA256 Control Plane signature verification & Bidirectional Fleet Policy Sync
         String sig = client.computeHmacSignature(1700000000L, "{\"hello\":\"world\"}");
         assertTrue(sig.startsWith("sha256="));
         assertEquals(71, sig.length());
+
+        String heartbeatJson = manager.buildHeartbeatJson();
+        assertTrue(heartbeatJson.contains("\"sdkVersion\":\"0.5.0\""));
+        assertTrue(heartbeatJson.contains("\"projectId\":\"acme-saas-prod\""));
+
+        String cloudResponse = """
+                {
+                  "accepted": true,
+                  "policyVersion": 7,
+                  "desiredPolicy": {
+                    "mode": "observe",
+                    "underAttackLockdown": true,
+                    "allowlistedIps": ["198.51.100.10"],
+                    "quarantinedIps": [{"ip": "203.0.113.222", "banSeconds": 1800, "reason": "fleet-botnet"}],
+                    "pardonedActorHashes": []
+                  }
+                }
+                """;
+        RemoteFleetPolicy parsedPolicy = RemoteFleetPolicy.parseFromSyncResponse(cloudResponse);
+        assertNotNull(parsedPolicy);
+        assertEquals(7L, parsedPolicy.policyVersion());
+        assertTrue(manager.applyRemotePolicy(parsedPolicy));
+        assertFalse(manager.applyRemotePolicy(parsedPolicy)); // Idempotent on same policyVersion!
+        assertEquals(ShieldMode.OBSERVE, engine.currentMode());
+        assertTrue(engine.isUnderAttackLockdown());
+        assertTrue(engine.isAllowlistedIp("198.51.100.10"));
+        engine.setRuntimeMode(ShieldMode.ENFORCE);
+        assertFalse(engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/api/public", "203.0.113.222")).allowed());
     }
 }

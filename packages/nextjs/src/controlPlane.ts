@@ -5,10 +5,14 @@ import {
   isDisallowedCrossSiteMutation,
   isOffensiveScannerUserAgent,
 } from "./formShield.js";
-import { sha256Prefix16Hex } from "./privacy.js";
-import type { ShieldMode } from "./types.js";
+import type { BlockReason, SecurityEvent, ShieldMode } from "./types.js";
 
-export const OPENSHIELD_SDK_VERSION = "0.4.1";
+export const OPENSHIELD_SDK_VERSION = "0.5.0";
+
+export const HEADER_OPENSHIELD_PROJECT = "X-OpenShield-Project";
+export const HEADER_OPENSHIELD_KEY = "X-OpenShield-Key";
+export const HEADER_OPENSHIELD_TIMESTAMP = "X-OpenShield-Timestamp";
+export const HEADER_OPENSHIELD_SIGNATURE = "X-OpenShield-Signature";
 
 export interface DefenseRingStatus {
   readonly id: string;
@@ -49,6 +53,64 @@ export interface DiagnosticSelfTestReport {
   readonly probes: readonly DiagnosticProbeResult[];
 }
 
+export interface RemoteQuarantineDirective {
+  readonly ip: string;
+  readonly banSeconds: number;
+  readonly reason?: string;
+}
+
+export interface RemoteFleetPolicy {
+  readonly policyVersion: number;
+  readonly mode?: ShieldMode;
+  readonly underAttackLockdown?: boolean;
+  readonly allowlistedIps?: readonly string[];
+  readonly quarantinedIps?: readonly RemoteQuarantineDirective[];
+  readonly pardonedActorHashes?: readonly string[];
+}
+
+export interface CloudHeartbeatPayload {
+  readonly sdkVersion: string;
+  readonly runtime: "nextjs-typescript" | "java-spring-boot";
+  readonly projectId: string;
+  readonly instanceId: string;
+  readonly sentAt: string;
+  readonly appliedPolicyVersion: number;
+  readonly posture: {
+    readonly score: number;
+    readonly grade: string;
+    readonly activeMode: ShieldMode;
+    readonly underAttackLockdown: boolean;
+    readonly allowlistedIpCount: number;
+  };
+  readonly metrics: {
+    readonly totalRequestsEvaluated: number;
+    readonly totalThreatsFlagged: number;
+    readonly totalRequestsBlocked: number;
+    readonly countsByReason: Partial<Record<BlockReason, number>>;
+  };
+  readonly recentEvents: readonly Pick<
+    SecurityEvent,
+    | "timestamp"
+    | "type"
+    | "reason"
+    | "enforced"
+    | "actorHash"
+    | "method"
+    | "sanitizedPath"
+    | "strikeCount"
+    | "banDurationSeconds"
+  >[];
+}
+
+export interface CloudSyncOutcome {
+  readonly configured: boolean;
+  readonly delivered: boolean;
+  readonly httpStatus: number;
+  readonly attemptedAt: string;
+  readonly policyApplied: boolean;
+  readonly appliedPolicyVersion: number;
+}
+
 function computeGrade(score: number): "A+" | "A" | "B" | "C" | "D" {
   if (score >= 98) return "A+";
   if (score >= 90) return "A";
@@ -57,93 +119,295 @@ function computeGrade(score: number): "A+" | "A" | "B" | "C" | "D" {
   return "D";
 }
 
+function randomInstanceId(): string {
+  const bytes = new Uint8Array(6);
+  globalThis.crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `inst_${hex}`;
+}
+
 /**
- * Module 5 — Next.js / TypeScript Control Plane Manager (Posture Score, Non-Destructive 5-Ring Self-Test & HMAC Heartbeat).
+ * Computes the canonical 64-hex Web Crypto HMAC-SHA256 signature (`sha256=<hex>`)
+ * byte-for-byte compatible with Java's `ControlPlaneSyncClient.computeHmacSignature`.
+ */
+export async function computeControlPlaneHmac(
+  secret: string,
+  epochSeconds: number,
+  jsonBody: string,
+): Promise<string> {
+  const effectiveSecret = secret.trim() || "openshield-unsigned-local";
+  const encoder = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    encoder.encode(effectiveSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sigBuffer = await globalThis.crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(`${Math.trunc(epochSeconds)}.${jsonBody}`),
+  );
+  const hex = Array.from(new Uint8Array(sigBuffer), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+  return `sha256=${hex}`;
+}
+
+/**
+ * Module 5 — Next.js / TypeScript Control Plane Manager
+ * (Posture Score, Non-Destructive 5-Ring Self-Test & Bidirectional HMAC Cloud Fleet Sync).
  */
 export function createControlPlaneManager(options: {
   readonly engine: ShieldEngine;
   readonly offensiveScannerTrapEnabled?: boolean;
   readonly aiShieldEnabled?: boolean;
+  readonly endpointUrl?: string;
   readonly projectId?: string;
+  readonly apiKey?: string;
   readonly syncSecret?: string;
+  readonly instanceId?: string;
 }) {
   const { engine } = options;
   const scannerEnabled = options.offensiveScannerTrapEnabled ?? true;
   const aiEnabled = options.aiShieldEnabled ?? true;
+  const endpointUrl = options.endpointUrl?.trim() ?? "";
+  const projectId = options.projectId?.trim() || "default-project";
+  const apiKey = options.apiKey?.trim() ?? "";
+  const syncSecret = options.syncSecret?.trim() || "openshield-unsigned-local";
+  const instanceId = options.instanceId?.trim() || randomInstanceId();
+  let appliedPolicyVersion = 0;
+
+  function evaluatePosture(): ShieldPostureReport {
+    const snap = engine.snapshot();
+    const enforce = snap.mode === "enforce";
+    const lockdown = engine.isUnderAttackLockdown();
+    let score = 0;
+    const recommendations: string[] = [];
+
+    if (snap.enabled) score += 20; // Ring 1
+    if (snap.enabled) score += 25; // Ring 2
+    if (snap.enabled && scannerEnabled) score += 20; // Ring 3
+    if (snap.enabled && aiEnabled) score += 20; // Ring 4
+    if (snap.enabled) score += enforce ? 15 : 7; // Ring 5
+
+    if (!enforce) {
+      recommendations.push(
+        "Shield is currently in observe mode. Switch to enforce once baseline traffic is verified to reach 100/100 (A+).",
+      );
+    }
+
+    const rings: DefenseRingStatus[] = [
+      {
+        id: "ring-1",
+        title: "Ring 1 — Perimeter Deception, Traversal & Burst Guard",
+        active: snap.enabled,
+        statusLabel: enforce ? "ENFORCING" : "OBSERVING",
+        owaspMapping: "OWASP API4:2023 / API8:2023",
+        gdprMapping: "GDPR Art. 32(1)(b) Resilience",
+      },
+      {
+        id: "ring-2",
+        title: "Ring 2 — Token-Bucket Quotas, Shared-Wi-Fi Immunity & Stolen-Session DLP",
+        active: snap.enabled,
+        statusLabel: enforce ? "ENFORCING" : "OBSERVING",
+        owaspMapping: "OWASP API1:2023 BOLA / API6:2023",
+        gdprMapping: "GDPR Art. 32(1)(d) Exfiltration Containment",
+      },
+      {
+        id: "ring-3",
+        title: "Ring 3 — Zero-CAPTCHA Form, Sec-Fetch-Site CSRF & Scanner Armor",
+        active: snap.enabled && scannerEnabled,
+        statusLabel: lockdown ? "LOCKDOWN_STRICT" : "ACTIVE",
+        owaspMapping: "OWASP OAT-014 / CSRF",
+        gdprMapping: "GDPR Art. 25 Privacy-Preserving Bot Defense",
+      },
+      {
+        id: "ring-4",
+        title: "Ring 4 — AI Prompt-Injection, Unicode Smuggling & Wallet Kill-Switch",
+        active: snap.enabled && aiEnabled,
+        statusLabel: aiEnabled ? "ACTIVE" : "PARTIAL",
+        owaspMapping: "OWASP LLM01:2025 / LLM10:2025",
+        gdprMapping: "GDPR Art. 32 Automated Processing Integrity",
+      },
+      {
+        id: "ring-5",
+        title: "Ring 5 — GDPR SHA-256 Telemetry, Runtime Lockdown & Audit Attestation",
+        active: snap.enabled,
+        statusLabel: enforce ? "FULL_ENFORCEMENT" : "SHADOW_AUDIT",
+        owaspMapping: "OWASP API9:2023",
+        gdprMapping: "GDPR Art. 25 Pseudonymization & Art. 32(1)(d)",
+      },
+    ];
+
+    return {
+      score,
+      grade: computeGrade(score),
+      activeMode: snap.mode,
+      underAttackLockdown: lockdown,
+      allowlistedIpCount: engine.allowlistedIps().length,
+      evaluatedAt: new Date().toISOString(),
+      rings,
+      recommendations,
+    };
+  }
+
+  function applyRemotePolicy(policy: RemoteFleetPolicy): boolean {
+    if (!policy || typeof policy.policyVersion !== "number" || policy.policyVersion <= appliedPolicyVersion) {
+      return false;
+    }
+    if (policy.mode === "enforce" || policy.mode === "observe") {
+      engine.setRuntimeMode(policy.mode);
+    }
+    if (typeof policy.underAttackLockdown === "boolean") {
+      engine.setUnderAttackLockdown(policy.underAttackLockdown);
+    }
+    if (Array.isArray(policy.allowlistedIps)) {
+      const desired = new Set(policy.allowlistedIps.map((ip) => ip.trim()).filter(Boolean));
+      for (const existing of engine.allowlistedIps()) {
+        if (!desired.has(existing)) {
+          engine.removeAllowlistedIp(existing);
+        }
+      }
+      for (const ip of desired) {
+        engine.allowlistIp(ip);
+      }
+    }
+    if (Array.isArray(policy.quarantinedIps)) {
+      for (const q of policy.quarantinedIps) {
+        if (q?.ip && !engine.isAllowlistedIp(q.ip)) {
+          engine.manualQuarantineIp(q.ip, Math.max(60, q.banSeconds || 3600), q.reason ?? "cloud-fleet-policy");
+        }
+      }
+    }
+    if (Array.isArray(policy.pardonedActorHashes)) {
+      for (const hash of policy.pardonedActorHashes) {
+        if (hash) {
+          engine.pardonByActorHash(hash);
+        }
+      }
+    }
+    appliedPolicyVersion = policy.policyVersion;
+    return true;
+  }
+
+  function buildHeartbeatPayload(now = new Date()): CloudHeartbeatPayload {
+    const posture = evaluatePosture();
+    const snap = engine.snapshot();
+    return {
+      sdkVersion: OPENSHIELD_SDK_VERSION,
+      runtime: "nextjs-typescript",
+      projectId,
+      instanceId,
+      sentAt: now.toISOString(),
+      appliedPolicyVersion,
+      posture: {
+        score: posture.score,
+        grade: posture.grade,
+        activeMode: posture.activeMode,
+        underAttackLockdown: posture.underAttackLockdown,
+        allowlistedIpCount: posture.allowlistedIpCount,
+      },
+      metrics: {
+        totalRequestsEvaluated: snap.totalRequestsEvaluated,
+        totalThreatsFlagged: snap.totalThreatsFlagged,
+        totalRequestsBlocked: snap.totalRequestsBlocked,
+        countsByReason: snap.countsByReason,
+      },
+      recentEvents: snap.recentEvents.slice(0, 25).map((ev) => ({
+        timestamp: ev.timestamp,
+        type: ev.type,
+        reason: ev.reason,
+        enforced: ev.enforced,
+        actorHash: ev.actorHash,
+        method: ev.method,
+        sanitizedPath: ev.sanitizedPath,
+        strikeCount: ev.strikeCount,
+        banDurationSeconds: ev.banDurationSeconds,
+      })),
+    };
+  }
 
   return {
-    evaluatePosture(): ShieldPostureReport {
-      const snap = engine.snapshot();
-      const enforce = snap.mode === "enforce";
-      const lockdown = engine.isUnderAttackLockdown();
-      let score = 0;
-      const recommendations: string[] = [];
+    instanceId,
 
-      if (snap.enabled) score += 20; // Ring 1
-      if (snap.enabled) score += 25; // Ring 2
-      if (snap.enabled && scannerEnabled) score += 20; // Ring 3
-      if (snap.enabled && aiEnabled) score += 20; // Ring 4
-      if (snap.enabled) score += enforce ? 15 : 7; // Ring 5
+    appliedPolicyVersion(): number {
+      return appliedPolicyVersion;
+    },
 
-      if (!enforce) {
-        recommendations.push(
-          "Shield is currently in observe mode. Switch to enforce once baseline traffic is verified to reach 100/100 (A+).",
-        );
+    evaluatePosture,
+
+    applyRemotePolicy,
+
+    buildHeartbeatPayload,
+
+    async signPayload(epochSeconds: number, jsonBody: string): Promise<string> {
+      return computeControlPlaneHmac(syncSecret, epochSeconds, jsonBody);
+    },
+
+    async syncWithCloud(fetchImpl: typeof fetch = globalThis.fetch): Promise<CloudSyncOutcome> {
+      const now = new Date();
+      if (!endpointUrl || (!endpointUrl.startsWith("https://") && !endpointUrl.startsWith("http://"))) {
+        return {
+          configured: false,
+          delivered: false,
+          httpStatus: 0,
+          attemptedAt: now.toISOString(),
+          policyApplied: false,
+          appliedPolicyVersion,
+        };
       }
-
-      const rings: DefenseRingStatus[] = [
-        {
-          id: "ring-1",
-          title: "Ring 1 — Perimeter Deception, Traversal & Burst Guard",
-          active: snap.enabled,
-          statusLabel: enforce ? "ENFORCING" : "OBSERVING",
-          owaspMapping: "OWASP API4:2023 / API8:2023",
-          gdprMapping: "GDPR Art. 32(1)(b) Resilience",
-        },
-        {
-          id: "ring-2",
-          title: "Ring 2 — Token-Bucket Quotas, Shared-Wi-Fi Immunity & Stolen-Session DLP",
-          active: snap.enabled,
-          statusLabel: enforce ? "ENFORCING" : "OBSERVING",
-          owaspMapping: "OWASP API1:2023 BOLA / API6:2023",
-          gdprMapping: "GDPR Art. 32(1)(d) Exfiltration Containment",
-        },
-        {
-          id: "ring-3",
-          title: "Ring 3 — Zero-CAPTCHA Form, Sec-Fetch-Site CSRF & Scanner Armor",
-          active: snap.enabled && scannerEnabled,
-          statusLabel: lockdown ? "LOCKDOWN_STRICT" : "ACTIVE",
-          owaspMapping: "OWASP OAT-014 / CSRF",
-          gdprMapping: "GDPR Art. 25 Privacy-Preserving Bot Defense",
-        },
-        {
-          id: "ring-4",
-          title: "Ring 4 — AI Prompt-Injection, Unicode Smuggling & Wallet Kill-Switch",
-          active: snap.enabled && aiEnabled,
-          statusLabel: aiEnabled ? "ACTIVE" : "PARTIAL",
-          owaspMapping: "OWASP LLM01:2025 / LLM10:2025",
-          gdprMapping: "GDPR Art. 32 Automated Processing Integrity",
-        },
-        {
-          id: "ring-5",
-          title: "Ring 5 — GDPR SHA-256 Telemetry, Runtime Lockdown & Audit Attestation",
-          active: snap.enabled,
-          statusLabel: enforce ? "FULL_ENFORCEMENT" : "SHADOW_AUDIT",
-          owaspMapping: "OWASP API9:2023",
-          gdprMapping: "GDPR Art. 25 Pseudonymization & Art. 32(1)(d)",
-        },
-      ];
-
-      return {
-        score,
-        grade: computeGrade(score),
-        activeMode: snap.mode,
-        underAttackLockdown: lockdown,
-        allowlistedIpCount: engine.allowlistedIps().length,
-        evaluatedAt: new Date().toISOString(),
-        rings,
-        recommendations,
+      const epochSec = Math.floor(now.getTime() / 1000);
+      const body = JSON.stringify(buildHeartbeatPayload(now));
+      const signature = await computeControlPlaneHmac(syncSecret, epochSec, body);
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json; charset=utf-8",
+        [HEADER_OPENSHIELD_PROJECT]: projectId,
+        [HEADER_OPENSHIELD_TIMESTAMP]: String(epochSec),
+        [HEADER_OPENSHIELD_SIGNATURE]: signature,
       };
+      if (apiKey) {
+        headers[HEADER_OPENSHIELD_KEY] = apiKey;
+      }
+      try {
+        const res = await fetchImpl(endpointUrl, {
+          method: "POST",
+          headers,
+          body,
+        });
+        const ok = res.status >= 200 && res.status < 300;
+        let policyApplied = false;
+        if (ok) {
+          const json = (await res.json().catch(() => null)) as {
+            policyVersion?: number;
+            desiredPolicy?: Omit<RemoteFleetPolicy, "policyVersion">;
+          } | null;
+          if (json?.desiredPolicy && typeof json.policyVersion === "number") {
+            policyApplied = applyRemotePolicy({
+              policyVersion: json.policyVersion,
+              ...json.desiredPolicy,
+            });
+          }
+        }
+        return {
+          configured: true,
+          delivered: ok,
+          httpStatus: res.status,
+          attemptedAt: now.toISOString(),
+          policyApplied,
+          appliedPolicyVersion,
+        };
+      } catch {
+        return {
+          configured: true,
+          delivered: false,
+          httpStatus: 0,
+          attemptedAt: now.toISOString(),
+          policyApplied: false,
+          appliedPolicyVersion,
+        };
+      }
     },
 
     runDiagnosticSelfTest(): DiagnosticSelfTestReport {
@@ -246,11 +510,6 @@ export function createControlPlaneManager(options: {
         executedAt: new Date().toISOString(),
         probes,
       };
-    },
-
-    signPayload(epochSeconds: number, jsonBody: string): string {
-      const secret = options.syncSecret?.trim() || "openshield-local";
-      return `sha256=${sha256Prefix16Hex(`${secret}:${epochSeconds}.${jsonBody}`)}`;
     },
   };
 }

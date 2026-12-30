@@ -141,6 +141,20 @@ public class OpenShieldAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean(ControlPlaneAutoSyncLifecycle.class)
+    public ControlPlaneAutoSyncLifecycle openShieldControlPlaneAutoSyncLifecycle(
+            ControlPlaneManager controlPlaneManager,
+            OpenShieldProperties properties
+    ) {
+        OpenShieldProperties.ControlPlane cp = properties.getControlPlane();
+        return new ControlPlaneAutoSyncLifecycle(
+                controlPlaneManager,
+                cp.isAutoSyncEnabled(),
+                cp.getSyncIntervalSeconds()
+        );
+    }
+
+    @Bean
     public FilterRegistrationBean<OpenShieldFilter> openShieldFilterRegistration(
             ShieldEngine shieldEngine,
             TrustedClientIpResolver ipResolver,

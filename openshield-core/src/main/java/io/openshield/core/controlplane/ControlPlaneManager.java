@@ -15,6 +15,7 @@ import io.openshield.core.form.BrowserSignalInspector;
 import io.openshield.core.form.FormShield;
 import io.openshield.core.form.FormVerdict;
 import io.openshield.core.form.FormViolation;
+import io.openshield.core.telemetry.SecurityEvent;
 import io.openshield.core.telemetry.ShieldMetricsSnapshot;
 
 import java.nio.charset.StandardCharsets;
@@ -23,7 +24,10 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -39,13 +43,17 @@ import java.util.UUID;
  */
 public final class ControlPlaneManager {
 
-    public static final String SDK_VERSION = "0.4.1";
+    public static final String SDK_VERSION = "0.5.0";
 
     private final ShieldEngine engine;
     private final AiWalletShield walletShield;
     private final ControlPlaneSyncClient syncClient;
     private final boolean offensiveScannerTrapEnabled;
     private final Clock clock;
+    private final String instanceId = "inst_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+    private volatile long appliedPolicyVersion = 0L;
+    private volatile Instant lastSyncedAt = null;
+    private volatile boolean lastSyncDelivered = false;
 
     public ControlPlaneManager(
             ShieldEngine engine,
@@ -69,6 +77,170 @@ public final class ControlPlaneManager {
 
     public ControlPlaneSyncClient syncClient() {
         return syncClient;
+    }
+
+    public String instanceId() {
+        return instanceId;
+    }
+
+    public long appliedPolicyVersion() {
+        return appliedPolicyVersion;
+    }
+
+    public Instant lastSyncedAt() {
+        return lastSyncedAt;
+    }
+
+    public boolean lastSyncDelivered() {
+        return lastSyncDelivered;
+    }
+
+    /**
+     * Pushes a zero-PII HMAC-SHA256 signed telemetry heartbeat to OpenShield Cloud Control Plane
+     * and applies any newer {@link RemoteFleetPolicy} returned by the server.
+     */
+    public synchronized ControlPlaneSyncClient.SyncOutcome syncWithCloud() {
+        Instant now = Instant.now(clock);
+        if (!syncClient.isConfigured()) {
+            return new ControlPlaneSyncClient.SyncOutcome(false, false, 0, now, "");
+        }
+        String payload = buildHeartbeatJson();
+        ControlPlaneSyncClient.SyncOutcome outcome = syncClient.pushHeartbeat(payload, now);
+        this.lastSyncedAt = now;
+        this.lastSyncDelivered = outcome.delivered();
+        if (outcome.delivered() && outcome.responseBody() != null && !outcome.responseBody().isBlank()) {
+            RemoteFleetPolicy remotePolicy = RemoteFleetPolicy.parseFromSyncResponse(outcome.responseBody());
+            if (remotePolicy != null) {
+                applyRemotePolicy(remotePolicy);
+            }
+        }
+        return outcome;
+    }
+
+    /**
+     * Applies a {@link RemoteFleetPolicy} idempotently when its {@code policyVersion}
+     * is strictly newer than {@link #appliedPolicyVersion()}.
+     */
+    public synchronized boolean applyRemotePolicy(RemoteFleetPolicy policy) {
+        if (policy == null || policy.policyVersion() <= this.appliedPolicyVersion) {
+            return false;
+        }
+        if (policy.mode() != null) {
+            engine.setRuntimeMode(policy.mode());
+        }
+        if (policy.underAttackLockdown() != null) {
+            engine.setUnderAttackLockdown(policy.underAttackLockdown());
+        }
+        if (policy.allowlistedIps() != null) {
+            Set<String> desiredAllowlist = new LinkedHashSet<>(policy.allowlistedIps());
+            for (String currentIp : engine.allowlistedIps()) {
+                if (!desiredAllowlist.contains(currentIp)) {
+                    engine.removeAllowlistedIp(currentIp);
+                }
+            }
+            for (String desiredIp : desiredAllowlist) {
+                engine.allowlistIp(desiredIp);
+            }
+        }
+        if (policy.quarantinedIps() != null) {
+            for (RemoteFleetPolicy.QuarantineDirective q : policy.quarantinedIps()) {
+                if (!engine.isAllowlistedIp(q.ip())) {
+                    engine.manualQuarantineIp(q.ip(), q.banSeconds(), q.reason());
+                }
+            }
+        }
+        if (policy.pardonedActorHashes() != null) {
+            for (String actorHash : policy.pardonedActorHashes()) {
+                engine.pardonByActorHash(actorHash);
+            }
+        }
+        this.appliedPolicyVersion = policy.policyVersion();
+        return true;
+    }
+
+    /**
+     * Builds the canonical zero-PII JSON heartbeat payload transmitted to OpenShield Cloud.
+     */
+    public String buildHeartbeatJson() {
+        ShieldPostureReport posture = evaluatePosture();
+        ShieldMetricsSnapshot snap = engine.snapshot();
+        Instant now = Instant.now(clock);
+
+        StringBuilder sb = new StringBuilder(2048);
+        sb.append('{');
+        sb.append("\"sdkVersion\":\"").append(jsonEscape(SDK_VERSION)).append("\",");
+        sb.append("\"runtime\":\"java-spring-boot\",");
+        sb.append("\"projectId\":\"").append(jsonEscape(syncClient.projectId())).append("\",");
+        sb.append("\"instanceId\":\"").append(jsonEscape(instanceId)).append("\",");
+        sb.append("\"sentAt\":\"").append(now).append("\",");
+        sb.append("\"appliedPolicyVersion\":").append(appliedPolicyVersion).append(',');
+
+        sb.append("\"posture\":{");
+        sb.append("\"score\":").append(posture.score()).append(',');
+        sb.append("\"grade\":\"").append(jsonEscape(posture.grade())).append("\",");
+        sb.append("\"activeMode\":\"").append(posture.activeMode().name().toLowerCase(Locale.ROOT)).append("\",");
+        sb.append("\"underAttackLockdown\":").append(posture.underAttackLockdown()).append(',');
+        sb.append("\"allowlistedIpCount\":").append(posture.allowlistedIpCount()).append(',');
+        sb.append("\"aiGlobalSpentTodayMicros\":").append(posture.aiGlobalSpentTodayMicros()).append(',');
+        sb.append("\"aiGlobalDailyLimitMicros\":").append(posture.aiGlobalDailyLimitMicros());
+        sb.append("},");
+
+        sb.append("\"metrics\":{");
+        sb.append("\"totalRequestsEvaluated\":").append(snap.totalRequestsEvaluated()).append(',');
+        sb.append("\"totalThreatsFlagged\":").append(snap.totalThreatsFlagged()).append(',');
+        sb.append("\"totalRequestsBlocked\":").append(snap.totalRequestsBlocked()).append(',');
+        sb.append("\"countsByReason\":{");
+        boolean firstReason = true;
+        for (Map.Entry<BlockReason, Long> entry : snap.countsByReason().entrySet()) {
+            if (!firstReason) sb.append(',');
+            firstReason = false;
+            sb.append('"').append(entry.getKey().name()).append("\":").append(entry.getValue());
+        }
+        sb.append("}},");
+
+        sb.append("\"recentEvents\":[");
+        List<SecurityEvent> events = snap.recentEvents();
+        int limit = Math.min(25, events.size());
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) sb.append(',');
+            SecurityEvent ev = events.get(i);
+            sb.append('{');
+            sb.append("\"timestamp\":\"").append(ev.timestamp()).append("\",");
+            sb.append("\"type\":\"").append(ev.type().name()).append("\",");
+            sb.append("\"reason\":\"").append(ev.reason().name()).append("\",");
+            sb.append("\"enforced\":").append(ev.enforced()).append(',');
+            sb.append("\"actorHash\":\"").append(jsonEscape(ev.actorHash())).append("\",");
+            sb.append("\"method\":\"").append(jsonEscape(ev.method())).append("\",");
+            sb.append("\"sanitizedPath\":\"").append(jsonEscape(ev.sanitizedPath())).append("\",");
+            sb.append("\"strikeCount\":").append(ev.strikeCount()).append(',');
+            sb.append("\"banDurationSeconds\":").append(ev.banDurationSeconds());
+            sb.append('}');
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    private static String jsonEscape(String s) {
+        if (s == null) return "";
+        StringBuilder out = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        out.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+        return out.toString();
     }
 
     public ShieldPostureReport evaluatePosture() {

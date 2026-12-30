@@ -15,7 +15,7 @@ This document explains how **OpenShield** (`io.openshield` & `@openshield/nextjs
 
 ## 2. Distribution Channels Configured Out of the Box
 
-Every tagged release (`vX.Y.Z`, e.g. `v0.4.1`) triggers [`.github/workflows/release-sdk.yml`](./.github/workflows/release-sdk.yml), which publishes across **three channels simultaneously**:
+Every tagged release (`vX.Y.Z`, e.g. `v0.5.0`) triggers [`.github/workflows/release-sdk.yml`](./.github/workflows/release-sdk.yml), which publishes across **three channels simultaneously**:
 
 ### Channel A — GitHub Releases (Universal Zero-Token Install + `SHA256SUMS.txt`)
 - Automatically attaches:
@@ -25,7 +25,7 @@ Every tagged release (`vX.Y.Z`, e.g. `v0.4.1`) triggers [`.github/workflows/rele
   - `SHA256SUMS.txt` (cryptographic integrity checksums)
 - **Next.js customers can install immediately with zero credentials**:
   ```bash
-  npm install https://github.com/oraziospada17/open-shield/releases/download/v0.4.1/openshield-nextjs-0.4.1.tgz
+  npm install https://github.com/oraziospada17/open-shield/releases/download/v0.5.0/openshield-nextjs-0.5.0.tgz
   ```
 - **Hermetic / Air-Gapped Spring Boot customers** can vendor the Maven repository layout in one command:
   ```bash

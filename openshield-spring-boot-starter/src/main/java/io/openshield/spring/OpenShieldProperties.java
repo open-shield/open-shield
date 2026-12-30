@@ -668,6 +668,8 @@ public class OpenShieldProperties {
         private String projectId = "default-saas";
         private String apiKey = "";
         private String hmacSecret = "";
+        private boolean autoSyncEnabled = true;
+        private int syncIntervalSeconds = 30;
 
         public String getEndpointUrl() {
             return endpointUrl;
@@ -699,6 +701,22 @@ public class OpenShieldProperties {
 
         public void setHmacSecret(String hmacSecret) {
             this.hmacSecret = hmacSecret;
+        }
+
+        public boolean isAutoSyncEnabled() {
+            return autoSyncEnabled;
+        }
+
+        public void setAutoSyncEnabled(boolean autoSyncEnabled) {
+            this.autoSyncEnabled = autoSyncEnabled;
+        }
+
+        public int getSyncIntervalSeconds() {
+            return syncIntervalSeconds;
+        }
+
+        public void setSyncIntervalSeconds(int syncIntervalSeconds) {
+            this.syncIntervalSeconds = syncIntervalSeconds;
         }
     }
 }

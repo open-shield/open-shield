@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   HEADER_SHIELD_OBSERVED,
   buildHardenedSecurityHeaders,
+  computeControlPlaneHmac,
   createAiPromptShield,
   createAiWalletShield,
   createControlPlaneManager,
@@ -361,9 +362,15 @@ describe("@openshield/nextjs", () => {
     expect(wallet.tryReserve("u3", 1000, 1000).rejectReason).toBe("GLOBAL_DAILY_KILL_SWITCH_TRIPPED");
   });
 
-  it("verifies Module 5 live runtime hot-swap, Under-Attack Lockdown, and 5-Ring Diagnostic Self-Test", () => {
+  it("verifies Module 5 live runtime hot-swap, Under-Attack Lockdown, 5-Ring Self-Test, and Cloud Fleet Sync", async () => {
     const shield = createNextShield({ mode: "observe", onEvent: () => {} });
-    const cp = createControlPlaneManager({ engine: shield.engine });
+    const cp = createControlPlaneManager({
+      engine: shield.engine,
+      endpointUrl: "https://cloud.openshield.io/api/v1/sync",
+      projectId: "acme-saas-prod",
+      apiKey: "osk_live_demo",
+      syncSecret: "hmac-secret-123",
+    });
 
     expect(cp.evaluatePosture().score).toBe(92);
     expect(cp.evaluatePosture().grade).toBe("A");
@@ -385,5 +392,35 @@ describe("@openshield/nextjs", () => {
     const selfTest = cp.runDiagnosticSelfTest();
     expect(selfTest.allPassed).toBe(true);
     expect(selfTest.passedCount).toBe(5);
+
+    // Verify 64-hex Web Crypto HMAC-SHA256 signature & bidirectional syncWithCloud
+    const sig = await computeControlPlaneHmac("hmac-secret-123", 1700000000, '{"hello":"world"}');
+    expect(sig).toMatch(/^sha256=[0-9a-f]{64}$/);
+
+    const outcome = await cp.syncWithCloud(async (_input, init) => {
+      const hdrs = new Headers(init?.headers);
+      expect(hdrs.get("X-OpenShield-Project")).toBe("acme-saas-prod");
+      expect(hdrs.get("X-OpenShield-Key")).toBe("osk_live_demo");
+      expect(hdrs.get("X-OpenShield-Signature")).toMatch(/^sha256=[0-9a-f]{64}$/);
+      return new Response(
+        JSON.stringify({
+          accepted: true,
+          policyVersion: 5,
+          desiredPolicy: {
+            mode: "enforce",
+            underAttackLockdown: true,
+            allowlistedIps: ["198.51.100.42"],
+            quarantinedIps: [{ ip: "203.0.113.211", banSeconds: 1800, reason: "fleet-ban" }],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    expect(outcome.delivered).toBe(true);
+    expect(outcome.policyApplied).toBe(true);
+    expect(cp.appliedPolicyVersion()).toBe(5);
+    expect(shield.engine.isUnderAttackLockdown()).toBe(true);
+    expect(shield.engine.isAllowlistedIp("198.51.100.42")).toBe(true);
+    expect(shield.engine.evaluateRequest("GET", "/search", "203.0.113.211").allowed).toBe(false);
   });
 });
