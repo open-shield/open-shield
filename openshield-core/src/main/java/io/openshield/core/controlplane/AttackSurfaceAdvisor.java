@@ -27,10 +27,23 @@ public final class AttackSurfaceAdvisor {
     private static final String SAMPLE_UUID = "11111111-2222-3333-4444-555555555555";
     private static final Pattern PATH_VAR_PATTERN = Pattern.compile("\\{[^}]+\\}");
 
-    private static final List<String> SENSITIVE_ENTITY_SEGMENTS = List.of(
-            "patient", "invoice", "file", "document", "email", "visit",
-            "order", "record", "customer", "account", "payment", "contract",
-            "medical", "prescription", "consent", "report"
+    private static final Set<String> SENSITIVE_ENTITY_SEGMENTS = Set.of(
+            "patient", "patients",
+            "invoice", "invoices",
+            "file", "files",
+            "document", "documents", "admin-documents",
+            "email", "emails",
+            "visit", "visits",
+            "order", "orders",
+            "record", "records",
+            "customer", "customers",
+            "account", "accounts",
+            "payment", "payments",
+            "contract", "contracts",
+            "prescription", "prescriptions",
+            "consent", "consents",
+            "report", "reports",
+            "clinic", "clinics"
     );
 
     private static final List<String> PUBLIC_MUTATION_MARKERS = List.of(
@@ -132,10 +145,11 @@ public final class AttackSurfaceAdvisor {
                 hasAiRoute = true;
             }
 
-            // Skip admin/internal/actuator/error routes from DLP & public-mutation checks
+            // Skip admin/internal/actuator/error/sync/webhook routes from DLP & public-mutation checks
             if (lowerPath.startsWith("/error")
                     || lowerPath.startsWith("/actuator")
                     || lowerPath.startsWith("/api/v1/admin/")
+                    || lowerPath.startsWith("/api/sync/")
                     || lowerPath.contains("/webhooks/")) {
                 continue;
             }
@@ -215,8 +229,9 @@ public final class AttackSurfaceAdvisor {
     }
 
     private static boolean isSensitiveEntityPath(String lowerPath) {
-        for (String segment : SENSITIVE_ENTITY_SEGMENTS) {
-            if (lowerPath.contains("/" + segment)) {
+        String[] parts = lowerPath.split("/");
+        for (String part : parts) {
+            if (!part.isEmpty() && !part.startsWith("{") && SENSITIVE_ENTITY_SEGMENTS.contains(part)) {
                 return true;
             }
         }

@@ -7,7 +7,7 @@ import {
 } from "./formShield.js";
 import type { BlockReason, SecurityEvent, ShieldMode } from "./types.js";
 
-export const OPENSHIELD_SDK_VERSION = "0.8.0";
+export const OPENSHIELD_SDK_VERSION = "0.8.1";
 
 export type SecurityGapSeverity = "HIGH" | "MEDIUM" | "LOW";
 
@@ -25,24 +25,41 @@ export interface DiscoveredEndpoint {
   readonly pathPattern: string;
 }
 
-const SENSITIVE_ENTITY_SEGMENTS = [
+const SENSITIVE_ENTITY_SEGMENTS = new Set<string>([
   "patient",
+  "patients",
   "invoice",
+  "invoices",
   "file",
+  "files",
   "document",
+  "documents",
+  "admin-documents",
   "email",
+  "emails",
   "visit",
+  "visits",
   "order",
+  "orders",
   "record",
+  "records",
   "customer",
+  "customers",
   "account",
+  "accounts",
   "payment",
+  "payments",
   "contract",
-  "medical",
+  "contracts",
   "prescription",
+  "prescriptions",
   "consent",
+  "consents",
   "report",
-] as const;
+  "reports",
+  "clinic",
+  "clinics",
+]);
 
 const PUBLIC_MUTATION_MARKERS = [
   "/public/",
@@ -108,14 +125,15 @@ export function analyzeAttackSurface(params: {
     const method = (ep.method || "GET").toUpperCase();
     const pattern = (ep.pathPattern || "").trim();
     const lower = pattern.toLowerCase();
-    if (!pattern || lower.includes("/webhooks/")) continue;
+    if (!pattern || lower.includes("/webhooks/") || lower.startsWith("/api/sync/")) continue;
     if (lower.includes("/ai/") || lower.includes("/llm/")) hasAiRoute = true;
 
+    const segments = lower.split("/").filter((s) => s.length > 0 && !s.startsWith("{") && !s.startsWith("["));
     if (
       seenDlp.size < 8 &&
       !lower.includes("/public/") &&
       (pattern.includes("[") || pattern.includes("{")) &&
-      SENSITIVE_ENTITY_SEGMENTS.some((s) => lower.includes(`/${s}`))
+      segments.some((s) => SENSITIVE_ENTITY_SEGMENTS.has(s))
     ) {
       const samplePath = pattern.replace(/[\[{][^\]}]+[\]}]/g, "11111111-2222-3333-4444-555555555555");
       if (!seenDlp.has(pattern) && !dlpPatterns.some((rx) => rx.test(samplePath))) {
