@@ -8,7 +8,7 @@ import {
 import { sha256Prefix16Hex } from "./privacy.js";
 import type { ShieldMode } from "./types.js";
 
-export const OPENSHIELD_SDK_VERSION = "0.4.0";
+export const OPENSHIELD_SDK_VERSION = "0.4.1";
 
 export interface DefenseRingStatus {
   readonly id: string;

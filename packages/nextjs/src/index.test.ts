@@ -374,7 +374,11 @@ describe("@openshield/nextjs", () => {
 
     shield.engine.manualQuarantineIp("203.0.113.199", 3600, "c2-probe");
     expect(shield.engine.evaluateRequest("GET", "/search", "203.0.113.199").allowed).toBe(false);
+    const latestHash = shield.snapshot().recentEvents[0]!.actorHash;
+    expect(shield.engine.pardonByActorHash(latestHash)).toBe(true);
+    expect(shield.engine.evaluateRequest("GET", "/search", "203.0.113.199").allowed).toBe(true);
 
+    shield.engine.manualQuarantineIp("203.0.113.199", 3600, "c2-probe-2");
     shield.engine.allowlistIp("203.0.113.199");
     expect(shield.engine.evaluateRequest("GET", "/search", "203.0.113.199").allowed).toBe(true);
 

@@ -467,6 +467,7 @@ export class ShieldEngine {
   private readonly errorCounter: SlidingWindowCounter;
   private readonly tokenBuckets: TokenBucketStore;
   private readonly distinctTracker: DistinctResourceTracker;
+  private readonly actorHashIndex: BoundedTtlStore<string[]>;
 
   private totalEvaluated = 0;
   private totalFlagged = 0;
@@ -565,6 +566,7 @@ export class ShieldEngine {
       this.exfiltrationMaxDistinct,
       maxActors,
     );
+    this.actorHashIndex = new BoundedTtlStore(maxActors);
   }
 
   evaluateRequest(
@@ -979,6 +981,19 @@ export class ShieldEngine {
     this.errorCounter.reset(key);
   }
 
+  pardonByActorHash(actorHash: string): boolean {
+    if (!actorHash?.trim()) return false;
+    const trimmed = actorHash.trim();
+    const keys = this.actorHashIndex.get(trimmed, this.clock());
+    if (!keys || keys.length === 0) return false;
+    for (const k of keys) {
+      this.quarantines.delete(k);
+      this.errorCounter.reset(k);
+    }
+    this.actorHashIndex.delete(trimmed);
+    return true;
+  }
+
   currentMode(): ShieldMode {
     return this.mode;
   }
@@ -1279,12 +1294,20 @@ export class ShieldEngine {
     nowMillis: number,
     enforcedOverride?: boolean,
   ): void {
+    const actorHash = this.hasher.anonymize(rawIdentity, nowMillis);
+    const parts = rawIdentity.split("|");
+    const assocKeys =
+      parts.length > 1 && parts[1]
+        ? [`ip:${parts[0]}`, `usr:${parts[1]}`]
+        : [`ip:${parts[0] || "unknown"}`];
+    this.actorHashIndex.set(actorHash, assocKeys, nowMillis + 86_400_000, nowMillis);
+
     const event: SecurityEvent = {
       timestamp: new Date(nowMillis).toISOString(),
       type,
       reason,
       enforced: enforcedOverride ?? (this.mode === "enforce"),
-      actorHash: this.hasher.anonymize(rawIdentity, nowMillis),
+      actorHash,
       method,
       sanitizedPath: sanitizePathForTelemetry(rawPath),
       strikeCount,

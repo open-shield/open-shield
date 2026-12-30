@@ -1,5 +1,6 @@
 package io.openshield.core;
 
+import io.openshield.core.internal.BoundedTtlStore;
 import io.openshield.core.internal.DistinctResourceTracker;
 import io.openshield.core.internal.HoneypotMatcher;
 import io.openshield.core.internal.QuarantineRegistry;
@@ -17,6 +18,7 @@ import io.openshield.core.telemetry.ShieldMetricsSnapshot;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
@@ -51,6 +53,7 @@ public final class ShieldEngine {
     private final SlidingWindowCounter suspiciousErrorCounter;
     private final TokenBucketStore tokenBucketStore;
     private final DistinctResourceTracker distinctResourceTracker;
+    private final BoundedTtlStore<List<String>> actorHashIndex;
     private final ShieldMetricsRecorder metricsRecorder;
     private volatile ShieldMode runtimeMode;
     private volatile boolean underAttackLockdown;
@@ -102,6 +105,7 @@ public final class ShieldEngine {
                 config.exfiltrationMaxDistinctResources(),
                 config.maxTrackedActors()
         );
+        this.actorHashIndex = new BoundedTtlStore<>(config.maxTrackedActors());
         this.metricsRecorder = new ShieldMetricsRecorder(Instant.now(this.clock));
         this.runtimeMode = this.config.mode();
         this.underAttackLockdown = false;
@@ -606,6 +610,27 @@ public final class ShieldEngine {
     }
 
     /**
+     * Pardons an active quarantine using its GDPR-anonymized {@code act_<16hex>} hash directly
+     * from the recent security events stream without ever exposing raw IPs to the browser.
+     */
+    public boolean pardonByActorHash(String actorHash) {
+        if (actorHash == null || actorHash.isBlank()) {
+            return false;
+        }
+        String trimmed = actorHash.trim();
+        List<String> keys = actorHashIndex.getIfPresent(trimmed, clock.millis());
+        if (keys == null || keys.isEmpty()) {
+            return false;
+        }
+        for (String key : keys) {
+            quarantineRegistry.pardon(key);
+            suspiciousErrorCounter.reset(key);
+        }
+        actorHashIndex.remove(trimmed);
+        return true;
+    }
+
+    /**
      * Records a Module 3 (Form/Browser) or Module 4 (AI Prompt/Wallet) security violation into
      * OpenShield's unified metrics snapshot and event stream, respecting {@code OBSERVE} vs {@code ENFORCE}.
      */
@@ -803,12 +828,22 @@ public final class ShieldEngine {
         String rawIdentity = (context.authenticatedActorId() != null)
                 ? context.clientIp() + "|" + context.authenticatedActorId()
                 : context.clientIp();
+        String actorHash = ipHasher.anonymize(rawIdentity);
+        List<String> associatedKeys = (context.authenticatedActorId() != null)
+                ? List.of(ipActorKey(context.clientIp()), userActorKey(context.authenticatedActorId()))
+                : List.of(ipActorKey(context.clientIp()));
+        actorHashIndex.compute(
+                actorHash,
+                nowMillis,
+                (k, old) -> new BoundedTtlStore.ExpiringValue<>(associatedKeys, nowMillis + 86_400_000L)
+        );
+
         SecurityEvent event = new SecurityEvent(
                 Instant.ofEpochMilli(nowMillis),
                 type,
                 reason,
                 (reason != BlockReason.TRUSTED_ANOMALY_OBSERVED) && (runtimeMode == ShieldMode.ENFORCE),
-                ipHasher.anonymize(rawIdentity),
+                actorHash,
                 context.method(),
                 SecurityEvent.sanitizePathForTelemetry(context.rawPath()),
                 strikeCount,

@@ -43,9 +43,13 @@ class Module5ControlPlaneTest {
         assertTrue(engine.evaluateRequest(
                 ShieldRequestContext.anonymous("GET", "/api/public", "198.51.100.70")).allowed());
 
-        // Manual quarantine on a hostile IP blocks immediately
+        // Manual quarantine on a hostile IP blocks immediately, and pardonByActorHash clears it without raw IP!
         engine.manualQuarantineIp("203.0.113.200", 3600L, "botnet-c2");
         assertFalse(engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/api/public", "203.0.113.200")).allowed());
+        String latestActorHash = engine.snapshot().recentEvents().getFirst().actorHash();
+        assertTrue(engine.pardonByActorHash(latestActorHash));
+        assertTrue(engine.evaluateRequest(
                 ShieldRequestContext.anonymous("GET", "/api/public", "203.0.113.200")).allowed());
 
         // Under-Attack Lockdown tightens anonymous pre-auth burst 4x (40 -> 10), while TRUSTED passes
