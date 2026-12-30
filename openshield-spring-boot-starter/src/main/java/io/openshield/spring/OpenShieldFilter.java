@@ -1,9 +1,12 @@
 package io.openshield.spring;
 
 import io.openshield.core.ActorTier;
+import io.openshield.core.BlockReason;
 import io.openshield.core.ShieldDecision;
 import io.openshield.core.ShieldEngine;
 import io.openshield.core.ShieldRequestContext;
+import io.openshield.core.form.BrowserSignalInspector;
+import io.openshield.core.telemetry.SecurityEventType;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -26,10 +29,28 @@ public class OpenShieldFilter extends OncePerRequestFilter {
 
     private final ShieldEngine engine;
     private final TrustedClientIpResolver ipResolver;
+    private final BrowserSignalInspector browserInspector;
+    private final boolean blockOffensiveScanners;
+    private final boolean blockCrossSiteMutations;
 
     public OpenShieldFilter(ShieldEngine engine, TrustedClientIpResolver ipResolver) {
+        this(engine, ipResolver, new BrowserSignalInspector(null, null), true, false);
+    }
+
+    public OpenShieldFilter(
+            ShieldEngine engine,
+            TrustedClientIpResolver ipResolver,
+            BrowserSignalInspector browserInspector,
+            boolean blockOffensiveScanners,
+            boolean blockCrossSiteMutations
+    ) {
         this.engine = engine;
         this.ipResolver = ipResolver;
+        this.browserInspector = (browserInspector != null)
+                ? browserInspector
+                : new BrowserSignalInspector(null, null);
+        this.blockOffensiveScanners = blockOffensiveScanners;
+        this.blockCrossSiteMutations = blockCrossSiteMutations;
     }
 
     @Override
@@ -61,6 +82,48 @@ public class OpenShieldFilter extends OncePerRequestFilter {
         if (!decision.allowed()) {
             ProblemResponseWriter.writeBlocked(response, decision);
             return;
+        }
+
+        // Module 3A: Offensive vulnerability scanner User-Agent trap (sqlmap, nikto, nuclei, zgrab...)
+        if (blockOffensiveScanners
+                && browserInspector.isOffensiveScannerUserAgent(request.getHeader("User-Agent"))) {
+            ShieldDecision scannerDecision = engine.reportModuleViolation(
+                    preContext,
+                    SecurityEventType.OFFENSIVE_SCANNER_DETECTED,
+                    BlockReason.OFFENSIVE_SCANNER_UA,
+                    403,
+                    engine.config().honeypotBanSeconds(),
+                    true,
+                    "offensive-scanner-ua"
+            );
+            if (!scannerDecision.allowed()) {
+                ProblemResponseWriter.writeBlocked(response, scannerDecision);
+                return;
+            }
+            decision = scannerDecision;
+        }
+
+        // Module 3B: Optional W3C Sec-Fetch-Site cross-site mutation CSRF guard
+        if (blockCrossSiteMutations
+                && !rawPath.startsWith("/api/v1/webhooks/")
+                && browserInspector.isDisallowedCrossSiteMutation(
+                        request.getMethod(),
+                        request.getHeader("Sec-Fetch-Site"),
+                        request.getHeader("Origin"))) {
+            ShieldDecision csrfDecision = engine.reportModuleViolation(
+                    preContext,
+                    SecurityEventType.CROSS_SITE_CSRF_BLOCKED,
+                    BlockReason.CROSS_SITE_MUTATION_BLOCKED,
+                    403,
+                    60L,
+                    false,
+                    "sec-fetch-site-cross-site"
+            );
+            if (!csrfDecision.allowed()) {
+                ProblemResponseWriter.writeBlocked(response, csrfDecision);
+                return;
+            }
+            decision = csrfDecision;
         }
 
         if (decision.wouldBlockInEnforce()) {

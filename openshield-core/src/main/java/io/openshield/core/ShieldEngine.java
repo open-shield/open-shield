@@ -523,6 +523,50 @@ public final class ShieldEngine {
         }
     }
 
+    /**
+     * Records a Module 3 (Form/Browser) or Module 4 (AI Prompt/Wallet) security violation into
+     * OpenShield's unified metrics snapshot and event stream, respecting {@code OBSERVE} vs {@code ENFORCE}.
+     */
+    public ShieldDecision reportModuleViolation(
+            ShieldRequestContext context,
+            SecurityEventType eventType,
+            BlockReason reason,
+            int recommendedHttpStatus,
+            long retryOrBanSeconds,
+            boolean quarantineIp,
+            String matchedRule
+    ) {
+        if (!config.enabled() || context == null) {
+            return ShieldDecision.allow();
+        }
+        long nowMillis = clock.millis();
+        int strike = 1;
+        long effectiveSeconds = Math.max(1L, retryOrBanSeconds);
+        if (quarantineIp && context.actorTier() != ActorTier.TRUSTED) {
+            QuarantineRegistry.QuarantineEntry ban = quarantineRegistry.quarantine(
+                    ipActorKey(context.clientIp()),
+                    reason,
+                    effectiveSeconds,
+                    Math.max(effectiveSeconds, config.autoQuarantineMaxBanSeconds()),
+                    matchedRule,
+                    nowMillis
+            );
+            strike = ban.strikeCount();
+            effectiveSeconds = ban.lastBanDurationSeconds();
+        }
+        ShieldDecision decision = ShieldDecision.violation(
+                config.mode(),
+                reason,
+                recommendedHttpStatus,
+                effectiveSeconds,
+                strike,
+                matchedRule
+        );
+        metricsRecorder.recordViolation(reason, !decision.allowed());
+        emitEvent(eventType, reason, context, strike, effectiveSeconds, matchedRule, nowMillis);
+        return decision;
+    }
+
     private QuotaDecision handleSessionOrActorCompromise(
             ShieldRequestContext context,
             BlockReason triggerReason,

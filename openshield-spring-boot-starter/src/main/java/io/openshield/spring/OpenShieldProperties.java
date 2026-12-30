@@ -33,6 +33,9 @@ public class OpenShieldProperties {
     private final AutoQuarantine autoQuarantine = new AutoQuarantine();
     private final Quotas quotas = new Quotas();
     private final Exfiltration exfiltration = new Exfiltration();
+    private final Browser browser = new Browser();
+    private final Form form = new Form();
+    private final Ai ai = new Ai();
 
     public ShieldConfig toShieldConfig() {
         Set<String> mergedExactPaths = new LinkedHashSet<>(ShieldConfig.DEFAULT_HONEYPOT_EXACT_PATHS);
@@ -202,6 +205,18 @@ public class OpenShieldProperties {
 
     public Exfiltration getExfiltration() {
         return exfiltration;
+    }
+
+    public Browser getBrowser() {
+        return browser;
+    }
+
+    public Form getForm() {
+        return form;
+    }
+
+    public Ai getAi() {
+        return ai;
     }
 
     public static class Honeypot {
@@ -523,6 +538,123 @@ public class OpenShieldProperties {
 
         public void setPathRegex(String pathRegex) {
             this.pathRegex = pathRegex;
+        }
+    }
+
+    public static class Browser {
+        private boolean blockOffensiveScanners = true;
+        private boolean blockCrossSiteMutations = false;
+        private List<String> allowedCrossSiteOrigins = new ArrayList<>();
+
+        public boolean isBlockOffensiveScanners() {
+            return blockOffensiveScanners;
+        }
+
+        public void setBlockOffensiveScanners(boolean blockOffensiveScanners) {
+            this.blockOffensiveScanners = blockOffensiveScanners;
+        }
+
+        public boolean isBlockCrossSiteMutations() {
+            return blockCrossSiteMutations;
+        }
+
+        public void setBlockCrossSiteMutations(boolean blockCrossSiteMutations) {
+            this.blockCrossSiteMutations = blockCrossSiteMutations;
+        }
+
+        public List<String> getAllowedCrossSiteOrigins() {
+            return allowedCrossSiteOrigins;
+        }
+
+        public void setAllowedCrossSiteOrigins(List<String> allowedCrossSiteOrigins) {
+            this.allowedCrossSiteOrigins = allowedCrossSiteOrigins;
+        }
+    }
+
+    public static class Form {
+        private String secretSeed = "";
+        private long minFillMillis = 1_200L;
+        private long maxTokenAgeMillis = 86_400_000L;
+        private boolean requireTimingToken = false;
+
+        public String getSecretSeed() {
+            return secretSeed;
+        }
+
+        public void setSecretSeed(String secretSeed) {
+            this.secretSeed = secretSeed;
+        }
+
+        public long getMinFillMillis() {
+            return minFillMillis;
+        }
+
+        public void setMinFillMillis(long minFillMillis) {
+            this.minFillMillis = minFillMillis;
+        }
+
+        public long getMaxTokenAgeMillis() {
+            return maxTokenAgeMillis;
+        }
+
+        public void setMaxTokenAgeMillis(long maxTokenAgeMillis) {
+            this.maxTokenAgeMillis = maxTokenAgeMillis;
+        }
+
+        public boolean isRequireTimingToken() {
+            return requireTimingToken;
+        }
+
+        public void setRequireTimingToken(boolean requireTimingToken) {
+            this.requireTimingToken = requireTimingToken;
+        }
+    }
+
+    public static class Ai {
+        private int maxPromptChars = 16_000;
+        private long inputMicrosPerMillion = 330_000L;
+        private long outputMicrosPerMillion = 2_750_000L;
+        private long maxActorDailyMicros = 2_000_000L;
+        private long maxGlobalDailyMicros = 25_000_000L;
+
+        public int getMaxPromptChars() {
+            return maxPromptChars;
+        }
+
+        public void setMaxPromptChars(int maxPromptChars) {
+            this.maxPromptChars = maxPromptChars;
+        }
+
+        public long getInputMicrosPerMillion() {
+            return inputMicrosPerMillion;
+        }
+
+        public void setInputMicrosPerMillion(long inputMicrosPerMillion) {
+            this.inputMicrosPerMillion = inputMicrosPerMillion;
+        }
+
+        public long getOutputMicrosPerMillion() {
+            return outputMicrosPerMillion;
+        }
+
+        public void setOutputMicrosPerMillion(long outputMicrosPerMillion) {
+            this.outputMicrosPerMillion = outputMicrosPerMillion;
+        }
+
+        public long getMaxActorDailyMicros() {
+            return maxActorDailyMicros;
+        }
+
+        public void setMaxActorDailyMicros(long maxActorDailyMicros) {
+            this.maxActorDailyMicros = maxActorDailyMicros;
+        }
+
+        public long getMaxGlobalDailyMicros() {
+            return maxGlobalDailyMicros;
+        }
+
+        public void setMaxGlobalDailyMicros(long maxGlobalDailyMicros) {
+            this.maxGlobalDailyMicros = maxGlobalDailyMicros;
         }
     }
 }

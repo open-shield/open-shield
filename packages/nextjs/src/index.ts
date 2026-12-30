@@ -1,10 +1,13 @@
 import { ShieldEngine, resolveTrustedClientIp } from "./engine.js";
+import { isDisallowedCrossSiteMutation, isOffensiveScannerUserAgent } from "./formShield.js";
 import type { NextShieldOptions, SecurityEvent, ShieldDecision } from "./types.js";
 
 export * from "./types.js";
 export * from "./headers.js";
 export * from "./cspReportGuard.js";
 export * from "./negativeLookupGuard.js";
+export * from "./formShield.js";
+export * from "./aiShield.js";
 export { ShieldEngine, resolveTrustedClientIp, fingerprintToken } from "./engine.js";
 
 export const HEADER_SHIELD_OBSERVED = "X-OpenShield-Observed";
@@ -76,6 +79,10 @@ function extractRawPathWithSearch(request: Request): string {
  */
 export function createNextShield(options: NextShieldOptions = {}) {
   const ipStrategy = options.ipStrategy ?? "rightmost_forwarded_for";
+  const blockOffensiveScanners = options.browser?.blockOffensiveScanners ?? true;
+  const blockCrossSiteMutations = options.browser?.blockCrossSiteMutations ?? false;
+  const allowedCrossSiteOrigins = options.browser?.allowedCrossSiteOrigins ?? [];
+  const honeypotBanSec = Math.max(60, options.honeypot?.banSeconds ?? 86_400);
   const engine = new ShieldEngine({
     ...options,
     onEvent: options.onEvent ?? defaultConsoleSink,
@@ -105,7 +112,7 @@ export function createNextShield(options: NextShieldOptions = {}) {
 
     /**
      * Wraps a Next.js `proxy(request)` handler with pre-auth Honeypot, Path Traversal,
-     * Quarantine, and Burst protection plus post-response Enumeration tracking.
+     * Quarantine, Offensive Scanner UA, Cross-Site CSRF, and Burst protection plus post-response Enumeration tracking.
      */
     wrapProxy<Req extends Request, Res extends Response>(
       handler: (request: Req) => Promise<Res> | Res,
@@ -113,10 +120,58 @@ export function createNextShield(options: NextShieldOptions = {}) {
       return async (request: Req): Promise<Res | Response> => {
         const clientIp = resolveTrustedClientIp(request.headers, ipStrategy);
         const rawPath = extractRawPathWithSearch(request);
-        const decision = engine.evaluateRequest(request.method, rawPath, clientIp);
+        let decision = engine.evaluateRequest(request.method, rawPath, clientIp);
 
         if (!decision.allowed) {
           return buildBlockedResponse(decision);
+        }
+
+        if (
+          blockOffensiveScanners &&
+          isOffensiveScannerUserAgent(request.headers.get("user-agent"))
+        ) {
+          const scannerDecision = engine.reportModuleViolation(
+            request.method,
+            rawPath,
+            clientIp,
+            null,
+            "ANONYMOUS",
+            "OFFENSIVE_SCANNER_DETECTED",
+            "OFFENSIVE_SCANNER_UA",
+            403,
+            honeypotBanSec,
+            true,
+            "offensive-scanner-ua",
+          );
+          if (!scannerDecision.allowed) {
+            return buildBlockedResponse(scannerDecision);
+          }
+          decision = scannerDecision;
+        }
+
+        if (
+          blockCrossSiteMutations &&
+          !rawPath.startsWith("/api/v1/webhooks/") &&
+          !rawPath.startsWith("/api/webhooks/") &&
+          isDisallowedCrossSiteMutation(request.method, request.headers, allowedCrossSiteOrigins)
+        ) {
+          const csrfDecision = engine.reportModuleViolation(
+            request.method,
+            rawPath,
+            clientIp,
+            null,
+            "ANONYMOUS",
+            "CROSS_SITE_CSRF_BLOCKED",
+            "CROSS_SITE_MUTATION_BLOCKED",
+            403,
+            60,
+            false,
+            "sec-fetch-site-cross-site",
+          );
+          if (!csrfDecision.allowed) {
+            return buildBlockedResponse(csrfDecision);
+          }
+          decision = csrfDecision;
         }
 
         const response = await handler(request);

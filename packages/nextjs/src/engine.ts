@@ -479,6 +479,11 @@ export class ShieldEngine {
     EXFILTRATION_VELOCITY_EXCEEDED: 0,
     SESSION_REVOKED: 0,
     TRUSTED_ANOMALY_OBSERVED: 0,
+    FORM_BOT_DETECTED: 0,
+    CROSS_SITE_MUTATION_BLOCKED: 0,
+    OFFENSIVE_SCANNER_UA: 0,
+    AI_PROMPT_INJECTION: 0,
+    AI_WALLET_BUDGET_EXCEEDED: 0,
   };
   private readonly recentEvents: SecurityEvent[] = [];
 
@@ -967,6 +972,56 @@ export class ShieldEngine {
     const key = `ip:${clientIp.trim()}`;
     this.quarantines.delete(key);
     this.errorCounter.reset(key);
+  }
+
+  reportModuleViolation(
+    method: string,
+    rawPath: string,
+    clientIp: string,
+    actorId: string | null,
+    tier: ActorTier,
+    eventType: SecurityEventType,
+    reason: Exclude<BlockReason, "NONE">,
+    recommendedHttpStatus: number,
+    retryOrBanSeconds: number,
+    quarantineIp: boolean,
+    matchedRule: string,
+  ): ShieldDecision {
+    if (!this.enabled) return ALLOW_DECISION;
+    const now = this.clock();
+    let strike = 1;
+    let effectiveSec = Math.max(1, retryOrBanSeconds);
+    if (quarantineIp && tier !== "TRUSTED") {
+      const ban = this.quarantineActor(
+        `ip:${clientIp || "unknown"}`,
+        reason,
+        effectiveSec,
+        Math.max(effectiveSec, this.autoQuarantineMaxBanSec),
+        matchedRule,
+        now,
+      );
+      strike = ban.strikeCount;
+      effectiveSec = ban.lastBanSeconds;
+    }
+    const decision = this.makeViolation(
+      reason,
+      recommendedHttpStatus,
+      effectiveSec,
+      strike,
+      matchedRule,
+    );
+    this.emit(
+      eventType,
+      reason,
+      (method || "GET").toUpperCase(),
+      rawPath,
+      actorId ? `${clientIp}|${actorId}` : clientIp,
+      strike,
+      effectiveSec,
+      matchedRule,
+      now,
+    );
+    return decision;
   }
 
   snapshot(): ShieldMetricsSnapshot {

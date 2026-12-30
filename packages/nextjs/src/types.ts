@@ -17,7 +17,12 @@ export type BlockReason =
   | "COST_QUOTA_EXCEEDED"
   | "EXFILTRATION_VELOCITY_EXCEEDED"
   | "SESSION_REVOKED"
-  | "TRUSTED_ANOMALY_OBSERVED";
+  | "TRUSTED_ANOMALY_OBSERVED"
+  | "FORM_BOT_DETECTED"
+  | "CROSS_SITE_MUTATION_BLOCKED"
+  | "OFFENSIVE_SCANNER_UA"
+  | "AI_PROMPT_INJECTION"
+  | "AI_WALLET_BUDGET_EXCEEDED";
 
 export type SecurityEventType =
   | "HONEYPOT_TRIGGERED"
@@ -27,7 +32,12 @@ export type SecurityEventType =
   | "COST_QUOTA_EXCEEDED"
   | "EXFILTRATION_DETECTED"
   | "SESSION_COMPROMISED_REVOKED"
-  | "TRUSTED_ACTOR_ANOMALY";
+  | "TRUSTED_ACTOR_ANOMALY"
+  | "FORM_BOT_BLOCKED"
+  | "CROSS_SITE_CSRF_BLOCKED"
+  | "OFFENSIVE_SCANNER_DETECTED"
+  | "AI_PROMPT_INJECTION_BLOCKED"
+  | "AI_WALLET_CIRCUIT_TRIPPED";
 
 export type IpResolutionStrategy =
   | "rightmost_forwarded_for"
@@ -150,5 +160,10 @@ export interface NextShieldOptions {
     readonly maxDistinctResources?: number;
     readonly revokedSessionRetentionSeconds?: number;
     readonly patterns?: readonly ResourceExtractionPattern[];
+  };
+  readonly browser?: {
+    readonly blockOffensiveScanners?: boolean;
+    readonly blockCrossSiteMutations?: boolean;
+    readonly allowedCrossSiteOrigins?: readonly string[];
   };
 }

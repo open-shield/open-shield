@@ -1,6 +1,10 @@
 package io.openshield.spring;
 
 import io.openshield.core.ShieldEngine;
+import io.openshield.core.ai.AiPromptShield;
+import io.openshield.core.ai.AiWalletShield;
+import io.openshield.core.form.BrowserSignalInspector;
+import io.openshield.core.form.FormShield;
 import io.openshield.core.telemetry.CompromisedSessionHandler;
 import io.openshield.core.telemetry.SecurityEventSink;
 import jakarta.servlet.DispatcherType;
@@ -20,6 +24,7 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 import java.time.Clock;
 import java.util.EnumSet;
+import java.util.LinkedHashSet;
 
 /**
  * Zero-code Spring Boot Auto-Configuration for OpenShield (Modules 1 &amp; 2 + Session Revocation).
@@ -72,12 +77,57 @@ public class OpenShieldAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean(FormShield.class)
+    public FormShield openShieldFormShield(OpenShieldProperties properties) {
+        OpenShieldProperties.Form f = properties.getForm();
+        return new FormShield(
+                f.getSecretSeed(),
+                f.getMinFillMillis(),
+                f.getMaxTokenAgeMillis(),
+                f.isRequireTimingToken(),
+                Clock.systemUTC()
+        );
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AiPromptShield.class)
+    public AiPromptShield openShieldAiPromptShield(OpenShieldProperties properties) {
+        return new AiPromptShield(properties.getAi().getMaxPromptChars());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AiWalletShield.class)
+    public AiWalletShield openShieldAiWalletShield(OpenShieldProperties properties) {
+        OpenShieldProperties.Ai ai = properties.getAi();
+        return new AiWalletShield(
+                ai.getInputMicrosPerMillion(),
+                ai.getOutputMicrosPerMillion(),
+                ai.getMaxActorDailyMicros(),
+                ai.getMaxGlobalDailyMicros(),
+                properties.getMaxTrackedActors(),
+                Clock.systemUTC()
+        );
+    }
+
+    @Bean
     public FilterRegistrationBean<OpenShieldFilter> openShieldFilterRegistration(
             ShieldEngine shieldEngine,
-            TrustedClientIpResolver ipResolver
+            TrustedClientIpResolver ipResolver,
+            OpenShieldProperties properties
     ) {
+        OpenShieldProperties.Browser b = properties.getBrowser();
+        BrowserSignalInspector inspector = new BrowserSignalInspector(
+                new LinkedHashSet<>(b.getAllowedCrossSiteOrigins()),
+                null
+        );
         FilterRegistrationBean<OpenShieldFilter> registration = new FilterRegistrationBean<>();
-        registration.setFilter(new OpenShieldFilter(shieldEngine, ipResolver));
+        registration.setFilter(new OpenShieldFilter(
+                shieldEngine,
+                ipResolver,
+                inspector,
+                b.isBlockOffensiveScanners(),
+                b.isBlockCrossSiteMutations()
+        ));
         registration.setName("openShieldFilter");
         registration.setOrder(FILTER_ORDER);
         registration.setDispatcherTypes(EnumSet.of(DispatcherType.REQUEST));
