@@ -23,7 +23,10 @@ export type BlockReason =
   | "OFFENSIVE_SCANNER_UA"
   | "AI_PROMPT_INJECTION"
   | "AI_WALLET_BUDGET_EXCEEDED"
-  | "BOLA_IDOR_ATTEMPT";
+  | "BOLA_IDOR_ATTEMPT"
+  | "AI_OUTPUT_PII_REDACTED"
+  | "AI_RAG_INDIRECT_INJECTION"
+  | "AI_CANARY_LEAK";
 
 export type SecurityEventType =
   | "HONEYPOT_TRIGGERED"
@@ -39,7 +42,10 @@ export type SecurityEventType =
   | "OFFENSIVE_SCANNER_DETECTED"
   | "AI_PROMPT_INJECTION_BLOCKED"
   | "AI_WALLET_CIRCUIT_TRIPPED"
-  | "BOLA_IDOR_BLOCKED";
+  | "BOLA_IDOR_BLOCKED"
+  | "AI_OUTPUT_PII_REDACTED"
+  | "AI_RAG_INDIRECT_INJECTION_BLOCKED"
+  | "AI_CANARY_LEAK_DETECTED";
 
 export type IpResolutionStrategy =
   | "rightmost_forwarded_for"

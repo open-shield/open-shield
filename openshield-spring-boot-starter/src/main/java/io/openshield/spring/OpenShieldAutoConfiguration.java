@@ -1,7 +1,11 @@
 package io.openshield.spring;
 
 import io.openshield.core.ShieldEngine;
+import io.openshield.core.ai.AiBidirectionalPipeline;
+import io.openshield.core.ai.AiCanaryGuard;
+import io.openshield.core.ai.AiOutputRedactor;
 import io.openshield.core.ai.AiPromptShield;
+import io.openshield.core.ai.AiRagSanitizer;
 import io.openshield.core.ai.AiWalletShield;
 import io.openshield.core.bola.BolaGuard;
 import io.openshield.core.bola.OpaqueIdSigner;
@@ -99,6 +103,42 @@ public class OpenShieldAutoConfiguration {
     @ConditionalOnMissingBean(AiPromptShield.class)
     public AiPromptShield openShieldAiPromptShield(OpenShieldProperties properties) {
         return new AiPromptShield(properties.getAi().getMaxPromptChars());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AiOutputRedactor.class)
+    public AiOutputRedactor openShieldAiOutputRedactor() {
+        return AiOutputRedactor.withDefaults();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AiRagSanitizer.class)
+    public AiRagSanitizer openShieldAiRagSanitizer() {
+        return AiRagSanitizer.withDefaults();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AiCanaryGuard.class)
+    public AiCanaryGuard openShieldAiCanaryGuard() {
+        return AiCanaryGuard.withDefaults();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(AiBidirectionalPipeline.class)
+    public AiBidirectionalPipeline openShieldAiBidirectionalPipeline(
+            AiPromptShield promptShield,
+            AiRagSanitizer ragSanitizer,
+            AiCanaryGuard canaryGuard,
+            AiOutputRedactor outputRedactor,
+            ShieldEngine shieldEngine
+    ) {
+        return new AiBidirectionalPipeline(
+                promptShield,
+                ragSanitizer,
+                canaryGuard,
+                outputRedactor,
+                shieldEngine
+        );
     }
 
     @Bean
