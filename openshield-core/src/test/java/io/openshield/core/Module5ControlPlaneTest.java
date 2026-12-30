@@ -116,7 +116,7 @@ class Module5ControlPlaneTest {
         assertEquals(71, sig.length());
 
         String heartbeatJson = manager.buildHeartbeatJson();
-        assertTrue(heartbeatJson.contains("\"sdkVersion\":\"0.6.0\""));
+        assertTrue(heartbeatJson.contains("\"sdkVersion\":\"" + ControlPlaneManager.SDK_VERSION + "\""));
         assertTrue(heartbeatJson.contains("\"projectId\":\"acme-saas-prod\""));
 
         String cloudResponse = """

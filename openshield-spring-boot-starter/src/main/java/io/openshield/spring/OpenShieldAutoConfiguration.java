@@ -30,10 +30,12 @@ import org.springframework.core.Ordered;
 import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
 import java.time.Clock;
 import java.util.EnumSet;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -220,6 +222,24 @@ public class OpenShieldAutoConfiguration {
                 controlPlaneManager,
                 cp.isAutoSyncEnabled(),
                 cp.getSyncIntervalSeconds()
+        );
+    }
+
+    @Bean
+    @ConditionalOnClass(RequestMappingHandlerMapping.class)
+    @ConditionalOnMissingBean(SpringAttackSurfaceScanner.class)
+    public SpringAttackSurfaceScanner openShieldAttackSurfaceScanner(
+            List<RequestMappingHandlerMapping> handlerMappings,
+            ControlPlaneManager controlPlaneManager,
+            Optional<ResourceOwnershipResolver> ownershipResolver,
+            OpenShieldProperties properties
+    ) {
+        return new SpringAttackSurfaceScanner(
+                handlerMappings,
+                controlPlaneManager,
+                properties.getBola().isEnabled(),
+                ownershipResolver.isPresent(),
+                properties.getBrowser().isBlockCrossSiteMutations()
         );
     }
 

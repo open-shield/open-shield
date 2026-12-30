@@ -43,7 +43,7 @@ import java.util.UUID;
  */
 public final class ControlPlaneManager {
 
-    public static final String SDK_VERSION = "0.6.0";
+    public static final String SDK_VERSION = "0.8.0";
 
     private final ShieldEngine engine;
     private final AiWalletShield walletShield;
@@ -54,6 +54,11 @@ public final class ControlPlaneManager {
     private volatile long appliedPolicyVersion = 0L;
     private volatile Instant lastSyncedAt = null;
     private volatile boolean lastSyncDelivered = false;
+    private volatile List<AttackSurfaceAdvisor.DiscoveredEndpoint> discoveredEndpoints = List.of();
+    private volatile boolean attackSurfaceRegistered = false;
+    private volatile boolean bolaEnabled = true;
+    private volatile boolean hasOwnershipResolver = false;
+    private volatile boolean blockCrossSiteMutations = false;
 
     public ControlPlaneManager(
             ShieldEngine engine,
@@ -93,6 +98,42 @@ public final class ControlPlaneManager {
 
     public boolean lastSyncDelivered() {
         return lastSyncDelivered;
+    }
+
+    /**
+     * Registers live application endpoints (discovered automatically by {@code SpringAttackSurfaceScanner}
+     * or manually) so OpenShield continuously reports configuration &amp; DLP gaps.
+     */
+    public void registerAttackSurface(
+            List<AttackSurfaceAdvisor.DiscoveredEndpoint> endpoints,
+            boolean bolaEnabled,
+            boolean hasOwnershipResolver,
+            boolean blockCrossSiteMutations
+    ) {
+        this.discoveredEndpoints = (endpoints == null) ? List.of() : List.copyOf(endpoints);
+        this.bolaEnabled = bolaEnabled;
+        this.hasOwnershipResolver = hasOwnershipResolver;
+        this.blockCrossSiteMutations = blockCrossSiteMutations;
+        this.attackSurfaceRegistered = true;
+    }
+
+    /**
+     * Runs the Runtime Attack Surface &amp; Security Gap Advisor against live routes and active config.
+     */
+    public List<SecurityGapFinding> evaluateGapFindings() {
+        if (!attackSurfaceRegistered) {
+            return List.of();
+        }
+        long aiLimit = (walletShield != null) ? walletShield.maxGlobalDailyMicros() : 0L;
+        return AttackSurfaceAdvisor.analyze(
+                engine.config(),
+                engine.currentMode(),
+                bolaEnabled,
+                hasOwnershipResolver,
+                blockCrossSiteMutations,
+                aiLimit,
+                discoveredEndpoints
+        );
     }
 
     /**
@@ -216,6 +257,20 @@ public final class ControlPlaneManager {
             sb.append("\"banDurationSeconds\":").append(ev.banDurationSeconds());
             sb.append('}');
         }
+        sb.append("],\"gapFindings\":[");
+        List<SecurityGapFinding> gaps = evaluateGapFindings();
+        for (int i = 0; i < gaps.size(); i++) {
+            if (i > 0) sb.append(',');
+            SecurityGapFinding g = gaps.get(i);
+            sb.append('{');
+            sb.append("\"id\":\"").append(jsonEscape(g.id())).append("\",");
+            sb.append("\"severity\":\"").append(g.severity().name()).append("\",");
+            sb.append("\"category\":\"").append(jsonEscape(g.category())).append("\",");
+            sb.append("\"title\":\"").append(jsonEscape(g.title())).append("\",");
+            sb.append("\"affectedRoute\":\"").append(jsonEscape(g.affectedRoute())).append("\",");
+            sb.append("\"remediation\":\"").append(jsonEscape(g.remediation())).append('"');
+            sb.append('}');
+        }
         sb.append("]}");
         return sb.toString();
     }
@@ -334,6 +389,19 @@ public final class ControlPlaneManager {
                 "OWASP API9:2023 Security Logging & Monitoring",
                 "GDPR Art. 25 Pseudonymization (Daily-Salted SHA-256 Actor Hashes) & Art. 32(1)(d) Regular Testing"
         ));
+
+        List<SecurityGapFinding> gaps = evaluateGapFindings();
+        int gapPenalty = 0;
+        for (SecurityGapFinding g : gaps) {
+            if (g.severity() == SecurityGapFinding.Severity.HIGH) {
+                gapPenalty += 5;
+                recommendations.add("[" + g.category() + "] " + g.title() + " (" + g.affectedRoute() + ")");
+            } else if (g.severity() == SecurityGapFinding.Severity.MEDIUM) {
+                gapPenalty += 2;
+                recommendations.add("[" + g.category() + "] " + g.title() + " (" + g.affectedRoute() + ")");
+            }
+        }
+        score = Math.max(0, score - Math.min(30, gapPenalty));
 
         String grade = computeGrade(score);
         long aiSpent = (walletShield != null) ? walletShield.globalSpentTodayMicros() : 0L;

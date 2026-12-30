@@ -7,7 +7,163 @@ import {
 } from "./formShield.js";
 import type { BlockReason, SecurityEvent, ShieldMode } from "./types.js";
 
-export const OPENSHIELD_SDK_VERSION = "0.6.0";
+export const OPENSHIELD_SDK_VERSION = "0.8.0";
+
+export type SecurityGapSeverity = "HIGH" | "MEDIUM" | "LOW";
+
+export interface SecurityGapFinding {
+  readonly id: string;
+  readonly severity: SecurityGapSeverity;
+  readonly category: "DLP" | "BOLA" | "QUOTA" | "CSRF" | "MODE" | "AI";
+  readonly title: string;
+  readonly affectedRoute: string;
+  readonly remediation: string;
+}
+
+export interface DiscoveredEndpoint {
+  readonly method: string;
+  readonly pathPattern: string;
+}
+
+const SENSITIVE_ENTITY_SEGMENTS = [
+  "patient",
+  "invoice",
+  "file",
+  "document",
+  "email",
+  "visit",
+  "order",
+  "record",
+  "customer",
+  "account",
+  "payment",
+  "contract",
+  "medical",
+  "prescription",
+  "consent",
+  "report",
+] as const;
+
+const PUBLIC_MUTATION_MARKERS = [
+  "/public/",
+  "/booking/",
+  "/onboarding/",
+  "/subscriptions/",
+  "/register",
+  "/contact",
+  "/lead",
+] as const;
+
+/**
+ * Module 5B — Runtime Attack Surface & Security Gap Advisor (ASPM).
+ */
+export function analyzeAttackSurface(params: {
+  readonly activeMode: ShieldMode;
+  readonly bolaEnabled?: boolean;
+  readonly blockCrossSiteMutations?: boolean;
+  readonly aiGlobalDailyLimitMicros?: number;
+  readonly dlpPatterns?: readonly RegExp[];
+  readonly quotaPrefixes?: readonly string[];
+  readonly endpoints?: readonly DiscoveredEndpoint[];
+}): readonly SecurityGapFinding[] {
+  const findings: SecurityGapFinding[] = [];
+  if (params.activeMode === "observe") {
+    findings.push({
+      id: "shield-mode-observe",
+      severity: "HIGH",
+      category: "MODE",
+      title: "OpenShield is running in OBSERVE mode (threats are logged but not blocked)",
+      affectedRoute: "global",
+      remediation: "Switch mode to 'enforce' in createNextShield() or hot-swap live from OpenShield Cloud.",
+    });
+  }
+  if (params.bolaEnabled === false) {
+    findings.push({
+      id: "bola-detector-disabled",
+      severity: "HIGH",
+      category: "BOLA",
+      title: "Ring 2B BOLA/IDOR behavioral probe detector is disabled",
+      affectedRoute: "global",
+      remediation: "Wire createBolaGuard() on protected Route Handlers to revoke sessions after repeated 403/404 ID probes.",
+    });
+  }
+  if (params.blockCrossSiteMutations === false) {
+    findings.push({
+      id: "csrf-sec-fetch-site-disabled",
+      severity: "MEDIUM",
+      category: "CSRF",
+      title: "W3C Sec-Fetch-Site cross-site mutation guard is disabled",
+      affectedRoute: "global",
+      remediation: "Set browser: { blockCrossSiteMutations: true, allowedCrossSiteOrigins: ['https://your-app.com'] }.",
+    });
+  }
+
+  const dlpPatterns = params.dlpPatterns ?? [];
+  const quotaPrefixes = params.quotaPrefixes ?? [];
+  const seenDlp = new Set<string>();
+  const seenQuota = new Set<string>();
+  let hasAiRoute = false;
+
+  for (const ep of params.endpoints ?? []) {
+    const method = (ep.method || "GET").toUpperCase();
+    const pattern = (ep.pathPattern || "").trim();
+    const lower = pattern.toLowerCase();
+    if (!pattern || lower.includes("/webhooks/")) continue;
+    if (lower.includes("/ai/") || lower.includes("/llm/")) hasAiRoute = true;
+
+    if (
+      seenDlp.size < 8 &&
+      !lower.includes("/public/") &&
+      (pattern.includes("[") || pattern.includes("{")) &&
+      SENSITIVE_ENTITY_SEGMENTS.some((s) => lower.includes(`/${s}`))
+    ) {
+      const samplePath = pattern.replace(/[\[{][^\]}]+[\]}]/g, "11111111-2222-3333-4444-555555555555");
+      if (!seenDlp.has(pattern) && !dlpPatterns.some((rx) => rx.test(samplePath))) {
+        seenDlp.add(pattern);
+        findings.push({
+          id: `dlp-uncovered-${seenDlp.size}`,
+          severity: "HIGH",
+          category: "DLP",
+          title: "Sensitive entity route is not covered by Anti-Exfiltration DLP patterns",
+          affectedRoute: `${method} ${pattern}`,
+          remediation: `Add a pattern for ${pattern} under exfiltration.patterns in createNextShield().`,
+        });
+      }
+    }
+
+    if (
+      seenQuota.size < 6 &&
+      (method === "POST" || method === "PUT" || method === "DELETE") &&
+      PUBLIC_MUTATION_MARKERS.some((m) => lower.includes(m))
+    ) {
+      const prefix = pattern.split(/[\[{]/)[0] || pattern;
+      if (!seenQuota.has(prefix) && !quotaPrefixes.some((p) => prefix.startsWith(p))) {
+        seenQuota.add(prefix);
+        findings.push({
+          id: `public-quota-missing-${seenQuota.size}`,
+          severity: "MEDIUM",
+          category: "QUOTA",
+          title: "Public mutation route relies only on generic anonymous quota",
+          affectedRoute: `${method} ${prefix}`,
+          remediation: `Add a dedicated route quota rule for ${prefix} under quotas.routes.`,
+        });
+      }
+    }
+  }
+
+  const aiLimit = params.aiGlobalDailyLimitMicros ?? 0;
+  if (hasAiRoute && (aiLimit <= 0 || aiLimit > 500_000_000)) {
+    findings.push({
+      id: "ai-budget-unbounded",
+      severity: "MEDIUM",
+      category: "AI",
+      title: "AI/LLM routes detected without a strict daily Denial-of-Wallet kill-switch",
+      affectedRoute: "/api/**/ai/**",
+      remediation: "Configure createAiWalletShield({ maxGlobalDailyMicros: 15_000_000 }) on your LLM gateway.",
+    });
+  }
+  return findings;
+}
 
 export const HEADER_OPENSHIELD_PROJECT = "X-OpenShield-Project";
 export const HEADER_OPENSHIELD_KEY = "X-OpenShield-Key";
@@ -100,6 +256,7 @@ export interface CloudHeartbeatPayload {
     | "strikeCount"
     | "banDurationSeconds"
   >[];
+  readonly gapFindings?: readonly SecurityGapFinding[];
 }
 
 export interface CloudSyncOutcome {
