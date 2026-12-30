@@ -5,7 +5,7 @@ export * from "./types.js";
 export * from "./headers.js";
 export * from "./cspReportGuard.js";
 export * from "./negativeLookupGuard.js";
-export { ShieldEngine, resolveTrustedClientIp } from "./engine.js";
+export { ShieldEngine, resolveTrustedClientIp, fingerprintToken } from "./engine.js";
 
 export const HEADER_SHIELD_OBSERVED = "X-OpenShield-Observed";
 
@@ -24,28 +24,42 @@ function defaultConsoleSink(event: SecurityEvent): void {
 }
 
 function buildBlockedResponse(decision: ShieldDecision): Response {
-  const status = decision.httpStatus;
+  const isRevoked = decision.httpStatus === 401 || decision.reason === "SESSION_REVOKED";
+  const status = isRevoked ? 401 : decision.httpStatus;
+  const title =
+    status === 401
+      ? "Session Terminated for Security"
+      : status === 429
+        ? "Too Many Requests"
+        : "Forbidden";
+  const detail =
+    status === 401
+      ? "Anomalous automated activity was detected on this session. Please sign in again to continue."
+      : decision.reason === "PRE_AUTH_BURST" || decision.reason === "COST_QUOTA_EXCEEDED"
+        ? "Too many requests. Please wait before retrying."
+        : "Access temporarily restricted by security policy.";
+  const code =
+    status === 401 ? "UNAUTHORIZED" : status === 429 ? "TOO_MANY_REQUESTS" : "FORBIDDEN";
+
   const body = JSON.stringify({
     type: "about:blank",
-    title: status === 429 ? "Too Many Requests" : "Forbidden",
+    title,
     status,
-    detail:
-      decision.reason === "PRE_AUTH_BURST"
-        ? "Request burst limit exceeded. Please retry shortly."
-        : "Access temporarily restricted by security policy.",
-    code: status === 429 ? "TOO_MANY_REQUESTS" : "FORBIDDEN",
+    detail,
+    code,
     reason: decision.reason,
     retryAfter: decision.retryAfterSeconds,
   });
 
-  return new Response(body, {
-    status,
-    headers: {
-      "Content-Type": "application/problem+json; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Retry-After": String(decision.retryAfterSeconds),
-    },
-  });
+  const headers: Record<string, string> = {
+    "Content-Type": "application/problem+json; charset=utf-8",
+    "Cache-Control": "no-store",
+  };
+  if (status !== 401) {
+    headers["Retry-After"] = String(decision.retryAfterSeconds);
+  }
+
+  return new Response(body, { status, headers });
 }
 
 function extractRawPathWithSearch(request: Request): string {

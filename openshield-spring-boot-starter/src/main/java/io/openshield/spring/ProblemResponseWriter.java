@@ -20,21 +20,31 @@ final class ProblemResponseWriter {
 
     static void writeBlocked(HttpServletResponse response, ShieldDecision decision) throws IOException {
         int status = decision.httpStatus();
-        String title = (status == 429) ? "Too Many Requests" : "Forbidden";
+        String title;
         String detail;
-        if (decision.reason() == BlockReason.COST_QUOTA_EXCEEDED) {
-            detail = "Too many requests for this operation. Please wait before retrying.";
-        } else if (decision.reason() == BlockReason.PRE_AUTH_BURST) {
-            detail = "Request burst limit exceeded. Please retry shortly.";
+        String code;
+
+        if (status == 401 || decision.reason() == BlockReason.SESSION_REVOKED) {
+            status = 401;
+            title = "Session Terminated for Security";
+            detail = "Anomalous automated activity was detected on this session. Please sign in again to continue.";
+            code = "UNAUTHORIZED";
+        } else if (status == 429) {
+            title = "Too Many Requests";
+            detail = (decision.reason() == BlockReason.COST_QUOTA_EXCEEDED)
+                    ? "Too many requests for this operation. Please wait before retrying."
+                    : "Request burst limit exceeded. Please retry shortly.";
+            code = "TOO_MANY_REQUESTS";
         } else {
+            title = "Forbidden";
             detail = "Access temporarily restricted by security policy.";
+            code = "FORBIDDEN";
         }
-        String code = (status == 429) ? "TOO_MANY_REQUESTS" : "FORBIDDEN";
 
         response.setStatus(status);
         response.setContentType(PROBLEM_JSON_CONTENT_TYPE);
         response.setHeader("Cache-Control", "no-store");
-        if (decision.retryAfterSeconds() > 0) {
+        if (status != 401 && decision.retryAfterSeconds() > 0) {
             response.setHeader(HEADER_RETRY_AFTER, String.valueOf(decision.retryAfterSeconds()));
         }
 

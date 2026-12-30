@@ -7,13 +7,12 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.HandlerMapping;
+
+import java.util.Map;
 
 /**
  * Stage 2 (Post-Auth) Spring MVC interceptor running after Spring Security JWT authentication.
- * <p>
- * Resolves the caller's cryptographically verified {@code ActorTier}, enforces deferred IP
- * quarantines on non-trusted callers, and evaluates Cost-Weighted Token Buckets (via YAML
- * route rules or {@link ShieldQuota} method/class annotations).
  */
 public class OpenShieldQuotaInterceptor implements HandlerInterceptor {
 
@@ -43,24 +42,33 @@ public class OpenShieldQuotaInterceptor implements HandlerInterceptor {
         Object pathAttr = request.getAttribute(OpenShieldFilter.ATTR_RAW_PATH);
         String rawPath = (pathAttr instanceof String s) ? s : OpenShieldFilter.extractRawPath(request);
 
+        Object fpAttr = request.getAttribute(OpenShieldFilter.ATTR_SESSION_FINGERPRINT);
+        String sessionFp = (fpAttr instanceof String s)
+                ? s
+                : SessionFingerprintExtractor.extractBearerFingerprint(request);
+
         VerifiedActorResolver.ResolvedActor actor = actorResolver.resolve(request);
         ShieldRequestContext verifiedContext = new ShieldRequestContext(
                 request.getMethod(),
                 rawPath,
                 clientIp,
                 actor.actorId(),
-                actor.tier()
+                actor.tier(),
+                sessionFp
         );
         request.setAttribute(OpenShieldFilter.ATTR_VERIFIED_CONTEXT, verifiedContext);
 
-        ShieldQuota annotation = findQuotaAnnotation(handler);
-        String quotaName = (annotation != null) ? annotation.name() : null;
-        int explicitCost = (annotation != null) ? annotation.cost() : 0;
+        ShieldQuota quotaAnnotation = findQuotaAnnotation(handler);
+        String quotaName = (quotaAnnotation != null) ? quotaAnnotation.name() : null;
+        int explicitCost = (quotaAnnotation != null) ? quotaAnnotation.cost() : 0;
+
+        String explicitResourceKey = resolveProtectedResourceKey(request, handler);
 
         ShieldEngine.QuotaDecision quotaResult = engine.evaluatePostAuthQuota(
                 verifiedContext,
                 quotaName,
-                explicitCost
+                explicitCost,
+                explicitResourceKey
         );
 
         if (quotaResult.limitCapacity() > 0) {
@@ -90,5 +98,26 @@ public class OpenShieldQuotaInterceptor implements HandlerInterceptor {
             return onMethod;
         }
         return hm.getBeanType().getAnnotation(ShieldQuota.class);
+    }
+
+    private static String resolveProtectedResourceKey(HttpServletRequest request, Object handler) {
+        if (!(handler instanceof HandlerMethod hm)) {
+            return null;
+        }
+        ShieldProtectedResource ann = hm.getMethodAnnotation(ShieldProtectedResource.class);
+        if (ann == null) {
+            ann = hm.getBeanType().getAnnotation(ShieldProtectedResource.class);
+        }
+        if (ann == null || ann.pathVariable().isBlank()) {
+            return null;
+        }
+        Object varsAttr = request.getAttribute(HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE);
+        if (varsAttr instanceof Map<?, ?> vars) {
+            Object val = vars.get(ann.pathVariable());
+            if (val != null && !val.toString().isBlank()) {
+                return ann.category() + ":" + val.toString().trim();
+            }
+        }
+        return null;
     }
 }

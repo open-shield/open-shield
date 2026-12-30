@@ -1,9 +1,11 @@
 import type {
   ActorTier,
   BlockReason,
+  CompromisedSessionEvent,
   IpResolutionStrategy,
   NextShieldOptions,
   QuotaDecision,
+  ResourceExtractionPattern,
   RouteQuotaRule,
   SecurityEvent,
   SecurityEventType,
@@ -13,7 +15,7 @@ import type {
   TierQuotaConfig,
   TrustedQuotaBehavior,
 } from "./types.js";
-import { PrivacyIpHasher, sanitizePathForTelemetry } from "./privacy.js";
+import { PrivacyIpHasher, sanitizePathForTelemetry, sha256Prefix16Hex } from "./privacy.js";
 
 export const DEFAULT_HONEYPOT_EXACT_PATHS = [
   "/.env",
@@ -67,6 +69,11 @@ export const DEFAULT_SAFE_EXCLUDED_PATHS = [
   "/sw.js",
   "/~offline",
 ] as const;
+
+export function fingerprintToken(rawToken: string | null | undefined): string | null {
+  if (!rawToken || !rawToken.trim()) return null;
+  return `sfp_${sha256Prefix16Hex(rawToken.trim())}`;
+}
 
 interface ExpiringEntry<V> {
   value: V;
@@ -283,6 +290,57 @@ export class TokenBucketStore {
   }
 }
 
+interface DistinctWindowSet {
+  windowId: number;
+  previousIds: ReadonlySet<string>;
+  currentIds: Set<string>;
+}
+
+export class DistinctResourceTracker {
+  private readonly store: BoundedTtlStore<DistinctWindowSet>;
+  private readonly windowMillis: number;
+  private readonly hardCap: number;
+
+  constructor(windowSeconds: number, maxDistinctThreshold: number, maxTrackedActors: number) {
+    this.windowMillis = Math.max(5, windowSeconds) * 1000;
+    this.hardCap = Math.max(10, maxDistinctThreshold * 2);
+    this.store = new BoundedTtlStore(maxTrackedActors);
+  }
+
+  recordAccessAndCountDistinct(actorKey: string, resourceKey: string, nowMillis: number): number {
+    const currentWindowId = Math.floor(nowMillis / this.windowMillis);
+    const existing = this.store.get(actorKey, nowMillis);
+    let prev: ReadonlySet<string> = new Set();
+    let curr = new Set<string>();
+    if (existing) {
+      if (existing.windowId === currentWindowId) {
+        prev = existing.previousIds;
+        curr = new Set(existing.currentIds);
+      } else if (existing.windowId === currentWindowId - 1) {
+        prev = existing.currentIds;
+        curr = new Set();
+      }
+    }
+    if (curr.size < this.hardCap) {
+      curr.add(resourceKey);
+    }
+    const union = new Set<string>(prev);
+    for (const item of curr) union.add(item);
+
+    this.store.set(
+      actorKey,
+      { windowId: currentWindowId, previousIds: prev, currentIds: curr },
+      nowMillis + 2 * this.windowMillis,
+      nowMillis,
+    );
+    return union.size;
+  }
+
+  reset(actorKey: string): void {
+    this.store.delete(actorKey);
+  }
+}
+
 function percentDecodeSafe(input: string): string | null {
   if (!input.includes("%")) return input;
   let out = "";
@@ -355,6 +413,12 @@ interface QuarantineEntry {
   matchedRule: string;
 }
 
+interface RevokedSessionEntry {
+  triggerReason: BlockReason;
+  untilMillis: number;
+  matchedRule: string;
+}
+
 const STRIKE_RETENTION_MS = 24 * 3600 * 1000;
 
 export class ShieldEngine {
@@ -362,6 +426,7 @@ export class ShieldEngine {
   private readonly mode: ShieldMode;
   private readonly clock: () => number;
   private readonly onEvent?: (event: SecurityEvent) => void;
+  private readonly onSessionCompromised?: (event: CompromisedSessionEvent) => void;
   private readonly hasher: PrivacyIpHasher;
   private readonly startedAtIso: string;
 
@@ -388,10 +453,18 @@ export class ShieldEngine {
   private readonly tierQuotas: Record<ActorTier, TierQuotaConfig>;
   private readonly routeRules: readonly RouteQuotaRule[];
 
+  private readonly exfiltrationEnabled: boolean;
+  private readonly exfiltrationWindowSec: number;
+  private readonly exfiltrationMaxDistinct: number;
+  private readonly revokedSessionRetentionSec: number;
+  private readonly resourcePatterns: readonly ResourceExtractionPattern[];
+
   private readonly quarantines: BoundedTtlStore<QuarantineEntry>;
+  private readonly revokedSessions: BoundedTtlStore<RevokedSessionEntry>;
   private readonly burstCounter: SlidingWindowCounter;
   private readonly errorCounter: SlidingWindowCounter;
   private readonly tokenBuckets: TokenBucketStore;
+  private readonly distinctTracker: DistinctResourceTracker;
 
   private totalEvaluated = 0;
   private totalFlagged = 0;
@@ -403,6 +476,8 @@ export class ShieldEngine {
     PRE_AUTH_BURST: 0,
     ENUMERATION_THRESHOLD: 0,
     COST_QUOTA_EXCEEDED: 0,
+    EXFILTRATION_VELOCITY_EXCEEDED: 0,
+    SESSION_REVOKED: 0,
     TRUSTED_ANOMALY_OBSERVED: 0,
   };
   private readonly recentEvents: SecurityEvent[] = [];
@@ -412,6 +487,7 @@ export class ShieldEngine {
     this.mode = options.mode ?? "enforce";
     this.clock = options.clock ?? (() => Date.now());
     this.onEvent = options.onEvent;
+    this.onSessionCompromised = options.onSessionCompromised;
     this.hasher = new PrivacyIpHasher(options.privacySaltSeed);
     this.startedAtIso = new Date(this.clock()).toISOString();
 
@@ -455,7 +531,7 @@ export class ShieldEngine {
     );
 
     this.costQuotasEnabled = options.quotas?.enabled ?? true;
-    this.trustedQuotaBehavior = options.quotas?.trustedQuotaBehavior ?? "alert_only";
+    this.trustedQuotaBehavior = options.quotas?.trustedQuotaBehavior ?? "revoke_session_and_alert";
     this.tierQuotas = {
       ANONYMOUS: options.quotas?.anonymous ?? { capacity: 60, refillPerSecond: 1.0 },
       STANDARD: options.quotas?.standard ?? { capacity: 150, refillPerSecond: 3.0 },
@@ -463,10 +539,25 @@ export class ShieldEngine {
     };
     this.routeRules = options.quotas?.routes ?? [];
 
+    this.exfiltrationEnabled = options.exfiltration?.enabled ?? true;
+    this.exfiltrationWindowSec = Math.max(5, options.exfiltration?.windowSeconds ?? 60);
+    this.exfiltrationMaxDistinct = Math.max(3, options.exfiltration?.maxDistinctResources ?? 30);
+    this.revokedSessionRetentionSec = Math.max(
+      300,
+      options.exfiltration?.revokedSessionRetentionSeconds ?? 86_400,
+    );
+    this.resourcePatterns = options.exfiltration?.patterns ?? [];
+
     this.quarantines = new BoundedTtlStore(maxActors);
+    this.revokedSessions = new BoundedTtlStore(maxActors);
     this.burstCounter = new SlidingWindowCounter(this.preAuthBurstWindowSec, maxActors);
     this.errorCounter = new SlidingWindowCounter(this.autoQuarantineWindowSec, maxActors);
     this.tokenBuckets = new TokenBucketStore(maxActors);
+    this.distinctTracker = new DistinctResourceTracker(
+      this.exfiltrationWindowSec,
+      this.exfiltrationMaxDistinct,
+      maxActors,
+    );
   }
 
   evaluateRequest(
@@ -474,6 +565,7 @@ export class ShieldEngine {
     rawPath: string,
     clientIp: string,
     deferIpQuarantineToPostAuth = false,
+    sessionFingerprint: string | null = null,
   ): ShieldDecision {
     if (!this.enabled) return ALLOW_DECISION;
     const upperMethod = (method || "GET").toUpperCase();
@@ -482,6 +574,14 @@ export class ShieldEngine {
     this.totalEvaluated += 1;
     const now = this.clock();
     const ipKey = `ip:${clientIp || "unknown"}`;
+
+    if (sessionFingerprint) {
+      const revoked = this.revokedSessions.get(sessionFingerprint, now);
+      if (revoked && revoked.untilMillis > now) {
+        const remaining = Math.max(1, Math.ceil((revoked.untilMillis - now) / 1000));
+        return this.makeViolation("SESSION_REVOKED", 401, remaining, 1, revoked.matchedRule);
+      }
+    }
 
     if (!deferIpQuarantineToPostAuth) {
       const active = this.quarantines.get(ipKey, now);
@@ -501,6 +601,19 @@ export class ShieldEngine {
         trap.rule,
         now,
       );
+      if (sessionFingerprint) {
+        this.revokeSessionOnce(
+          sessionFingerprint,
+          null,
+          "ANONYMOUS",
+          clientIp,
+          rawPath,
+          trap.reason,
+          0,
+          trap.rule,
+          now,
+        );
+      }
       const decision = this.makeViolation(
         trap.reason,
         this.honeypotHttpStatus,
@@ -556,6 +669,8 @@ export class ShieldEngine {
     actorId: string | null,
     tier: ActorTier = actorId ? "STANDARD" : "ANONYMOUS",
     explicitCostOverride = 0,
+    sessionFingerprint: string | null = null,
+    explicitResourceKey: string | null = null,
   ): QuotaDecision {
     if (!this.enabled || (method || "GET").toUpperCase() === "OPTIONS") {
       return { decision: ALLOW_DECISION, limitCapacity: 0, remainingTokens: 0 };
@@ -563,14 +678,29 @@ export class ShieldEngine {
 
     const now = this.clock();
     const ipKey = `ip:${clientIp || "unknown"}`;
+    const upperMethod = (method || "GET").toUpperCase();
 
-    // Verified TRUSTED actors (e.g. doctors/admins) bypass shared-IP NAT quarantines!
+    if (sessionFingerprint) {
+      const revoked = this.revokedSessions.get(sessionFingerprint, now);
+      if (revoked && revoked.untilMillis > now) {
+        const remaining = Math.max(1, Math.ceil((revoked.untilMillis - now) / 1000));
+        return {
+          decision: this.makeViolation("SESSION_REVOKED", 401, remaining, 1, revoked.matchedRule),
+          limitCapacity: 0,
+          remainingTokens: 0,
+        };
+      }
+    }
+
     if (tier !== "TRUSTED") {
       const activeIp = this.quarantines.get(ipKey, now);
       const activeUsr = actorId ? this.quarantines.get(`usr:${actorId}`, now) : undefined;
-      const active = (activeIp && activeIp.untilMillis > now)
-        ? activeIp
-        : (activeUsr && activeUsr.untilMillis > now ? activeUsr : undefined);
+      const active =
+        activeIp && activeIp.untilMillis > now
+          ? activeIp
+          : activeUsr && activeUsr.untilMillis > now
+            ? activeUsr
+            : undefined;
       if (active) {
         const remaining = Math.max(1, Math.ceil((active.untilMillis - now) / 1000));
         return {
@@ -581,12 +711,88 @@ export class ShieldEngine {
       }
     }
 
-    if (!this.costQuotasEnabled || this.isSafeExcluded(rawPath)) {
+    if (this.isSafeExcluded(rawPath)) {
       return { decision: ALLOW_DECISION, limitCapacity: 0, remainingTokens: 0 };
     }
 
     const actorBaseKey = actorId ? `usr:${actorId}` : ipKey;
-    const upperMethod = (method || "GET").toUpperCase();
+
+    // Distinct-Resource Anti-Exfiltration DLP
+    if (this.exfiltrationEnabled) {
+      const resourceKey = explicitResourceKey?.trim().toLowerCase() || this.extractResourceKey(rawPath);
+      if (resourceKey) {
+        const dlpKey = sessionFingerprint ? `dlp:sess:${sessionFingerprint}` : `dlp:${actorBaseKey}`;
+        const distinctCount = this.distinctTracker.recordAccessAndCountDistinct(dlpKey, resourceKey, now);
+        if (distinctCount > this.exfiltrationMaxDistinct) {
+          this.distinctTracker.reset(dlpKey);
+          const rule = `dlp-distinct-resources:${distinctCount}/${this.exfiltrationWindowSec}s`;
+          if (sessionFingerprint) {
+            this.revokeSessionOnce(
+              sessionFingerprint,
+              actorId,
+              tier,
+              clientIp,
+              rawPath,
+              "EXFILTRATION_VELOCITY_EXCEEDED",
+              distinctCount,
+              rule,
+              now,
+            );
+            const decision = this.makeViolation(
+              "SESSION_REVOKED",
+              401,
+              this.revokedSessionRetentionSec,
+              1,
+              rule,
+            );
+            this.emit(
+              "SESSION_COMPROMISED_REVOKED",
+              "EXFILTRATION_VELOCITY_EXCEEDED",
+              upperMethod,
+              rawPath,
+              actorId ? `${clientIp}|${actorId}` : clientIp,
+              1,
+              this.revokedSessionRetentionSec,
+              rule,
+              now,
+            );
+            return { decision, limitCapacity: 0, remainingTokens: 0 };
+          }
+          const ban = this.quarantineActor(
+            actorBaseKey,
+            "EXFILTRATION_VELOCITY_EXCEEDED",
+            this.autoQuarantineBaseBanSec,
+            this.autoQuarantineMaxBanSec,
+            rule,
+            now,
+          );
+          const decision = this.makeViolation(
+            "EXFILTRATION_VELOCITY_EXCEEDED",
+            403,
+            ban.lastBanSeconds,
+            ban.strikeCount,
+            rule,
+          );
+          this.emit(
+            "EXFILTRATION_DETECTED",
+            "EXFILTRATION_VELOCITY_EXCEEDED",
+            upperMethod,
+            rawPath,
+            actorId ? `${clientIp}|${actorId}` : clientIp,
+            ban.strikeCount,
+            ban.lastBanSeconds,
+            rule,
+            now,
+          );
+          return { decision, limitCapacity: 0, remainingTokens: 0 };
+        }
+      }
+    }
+
+    if (!this.costQuotasEnabled) {
+      return { decision: ALLOW_DECISION, limitCapacity: 0, remainingTokens: 0 };
+    }
+
     const matchedRoute = this.findRouteRule(upperMethod, rawPath);
     const cost = explicitCostOverride > 0 ? explicitCostOverride : (matchedRoute?.cost ?? 1);
 
@@ -618,8 +824,12 @@ export class ShieldEngine {
     }
 
     const tierQuota = this.tierQuotas[tier];
+    const bucketKey =
+      tier === "TRUSTED" && sessionFingerprint
+        ? `tier:TRUSTED:sess:${sessionFingerprint}`
+        : `tier:${tier}:${actorBaseKey}`;
     const tierRes = this.tokenBuckets.tryConsume(
-      `tier:${tier}:${actorBaseKey}`,
+      bucketKey,
       tierQuota.capacity,
       tierQuota.refillPerSecond,
       cost,
@@ -628,21 +838,55 @@ export class ShieldEngine {
 
     if (!tierRes.allowed) {
       const rule = `tier-quota:${tier.toLowerCase()}:${matchedRoute?.name ?? "default"}(cost=${cost})`;
-      if (tier === "TRUSTED" && this.trustedQuotaBehavior === "alert_only") {
-        this.recordMetrics("TRUSTED_ANOMALY_OBSERVED", false);
-        this.emit(
-          "TRUSTED_ACTOR_ANOMALY",
-          "TRUSTED_ANOMALY_OBSERVED",
-          upperMethod,
-          rawPath,
-          actorId ? `${clientIp}|${actorId}` : clientIp,
-          1,
-          tierRes.retryAfterSeconds,
-          rule,
-          now,
-          false,
-        );
-        return { decision: ALLOW_DECISION, limitCapacity: tierRes.limitCapacity, remainingTokens: 0 };
+      if (tier === "TRUSTED") {
+        if (this.trustedQuotaBehavior === "revoke_session_and_alert" && sessionFingerprint) {
+          this.revokeSessionOnce(
+            sessionFingerprint,
+            actorId,
+            tier,
+            clientIp,
+            rawPath,
+            "COST_QUOTA_EXCEEDED",
+            0,
+            rule,
+            now,
+          );
+          const decision = this.makeViolation(
+            "SESSION_REVOKED",
+            401,
+            this.revokedSessionRetentionSec,
+            1,
+            rule,
+          );
+          this.emit(
+            "SESSION_COMPROMISED_REVOKED",
+            "COST_QUOTA_EXCEEDED",
+            upperMethod,
+            rawPath,
+            actorId ? `${clientIp}|${actorId}` : clientIp,
+            1,
+            this.revokedSessionRetentionSec,
+            rule,
+            now,
+          );
+          return { decision, limitCapacity: 0, remainingTokens: 0 };
+        }
+        if (this.trustedQuotaBehavior === "alert_only") {
+          this.recordMetrics("TRUSTED_ANOMALY_OBSERVED", false);
+          this.emit(
+            "TRUSTED_ACTOR_ANOMALY",
+            "TRUSTED_ANOMALY_OBSERVED",
+            upperMethod,
+            rawPath,
+            actorId ? `${clientIp}|${actorId}` : clientIp,
+            1,
+            tierRes.retryAfterSeconds,
+            rule,
+            now,
+            false,
+          );
+          return { decision: ALLOW_DECISION, limitCapacity: tierRes.limitCapacity, remainingTokens: 0 };
+        }
       }
 
       const decision = this.makeViolation("COST_QUOTA_EXCEEDED", 429, tierRes.retryAfterSeconds, 1, rule);
@@ -737,6 +981,61 @@ export class ShieldEngine {
       countsByReason: { ...this.countsByReason },
       recentEvents: [...this.recentEvents],
     };
+  }
+
+  private extractResourceKey(rawPath: string): string | null {
+    if (this.resourcePatterns.length === 0 || !rawPath) return null;
+    const cleanPath = rawPath.split("?")[0] ?? "/";
+    for (const pattern of this.resourcePatterns) {
+      const m = pattern.pathRegex.exec(cleanPath);
+      if (m?.[1]?.trim()) {
+        return `${pattern.category}:${m[1].trim().toLowerCase()}`;
+      }
+    }
+    return null;
+  }
+
+  private revokeSessionOnce(
+    sessionFingerprint: string,
+    actorId: string | null,
+    tier: ActorTier,
+    clientIp: string,
+    rawPath: string,
+    triggerReason: BlockReason,
+    distinctResourcesAccessed: number,
+    rule: string,
+    nowMillis: number,
+  ): void {
+    const existing = this.revokedSessions.get(sessionFingerprint, nowMillis);
+    if (existing && existing.untilMillis > nowMillis) {
+      return;
+    }
+    const untilMillis = nowMillis + this.revokedSessionRetentionSec * 1000;
+    this.revokedSessions.set(
+      sessionFingerprint,
+      { triggerReason, untilMillis, matchedRule: rule },
+      untilMillis,
+      nowMillis,
+    );
+    if (this.onSessionCompromised) {
+      const rawIdentity = actorId ? `${clientIp}|${actorId}` : clientIp;
+      try {
+        this.onSessionCompromised({
+          timestamp: new Date(nowMillis).toISOString(),
+          actorId,
+          actorTier: tier,
+          sessionFingerprint,
+          actorHash: this.hasher.anonymize(rawIdentity, nowMillis),
+          triggerReason,
+          sanitizedPath: sanitizePathForTelemetry(rawPath),
+          distinctResourcesAccessed,
+          matchedRule: rule,
+          sessionRevoked: this.mode === "enforce",
+        });
+      } catch {
+        // Never crash request pipeline on alert handler error.
+      }
+    }
   }
 
   private findRouteRule(upperMethod: string, rawPath: string): RouteQuotaRule | undefined {

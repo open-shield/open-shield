@@ -1,6 +1,7 @@
 package io.openshield.spring;
 
 import io.openshield.core.ShieldEngine;
+import io.openshield.core.telemetry.CompromisedSessionHandler;
 import io.openshield.core.telemetry.SecurityEventSink;
 import jakarta.servlet.DispatcherType;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -21,7 +22,7 @@ import java.time.Clock;
 import java.util.EnumSet;
 
 /**
- * Zero-code Spring Boot Auto-Configuration for OpenShield (Modules 1 &amp; 2).
+ * Zero-code Spring Boot Auto-Configuration for OpenShield (Modules 1 &amp; 2 + Session Revocation).
  */
 @AutoConfiguration
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
@@ -35,6 +36,12 @@ public class OpenShieldAutoConfiguration {
     @ConditionalOnMissingBean(SecurityEventSink.class)
     public SecurityEventSink openShieldSecurityEventSink() {
         return new Slf4jSecurityEventSink();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(CompromisedSessionHandler.class)
+    public CompromisedSessionHandler openShieldCompromisedSessionHandler() {
+        return new Slf4jCompromisedSessionHandler();
     }
 
     @Bean
@@ -53,9 +60,15 @@ public class OpenShieldAutoConfiguration {
     @ConditionalOnMissingBean(ShieldEngine.class)
     public ShieldEngine openShieldEngine(
             OpenShieldProperties properties,
-            SecurityEventSink eventSink
+            SecurityEventSink eventSink,
+            CompromisedSessionHandler compromisedSessionHandler
     ) {
-        return new ShieldEngine(properties.toShieldConfig(), eventSink, Clock.systemUTC());
+        return new ShieldEngine(
+                properties.toShieldConfig(),
+                eventSink,
+                compromisedSessionHandler,
+                Clock.systemUTC()
+        );
     }
 
     @Bean

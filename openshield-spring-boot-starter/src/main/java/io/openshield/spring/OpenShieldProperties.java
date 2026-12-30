@@ -1,5 +1,6 @@
 package io.openshield.spring;
 
+import io.openshield.core.ResourceExtractionRule;
 import io.openshield.core.RouteQuotaRule;
 import io.openshield.core.ShieldConfig;
 import io.openshield.core.ShieldMode;
@@ -24,13 +25,14 @@ public class OpenShieldProperties {
     private int maxTrackedActors = 50_000;
     private List<String> safeExcludedPaths = new ArrayList<>(ShieldConfig.DEFAULT_SAFE_EXCLUDED_PATHS);
     private List<String> trustedRoles = new ArrayList<>(List.of("ROLE_DOCTOR", "ROLE_ADMIN"));
-    private TrustedQuotaBehavior trustedQuotaBehavior = TrustedQuotaBehavior.ALERT_ONLY;
+    private TrustedQuotaBehavior trustedQuotaBehavior = TrustedQuotaBehavior.REVOKE_SESSION_AND_ALERT;
     private String privacySaltSeed = "";
 
     private final Honeypot honeypot = new Honeypot();
     private final PreAuthBurst preAuthBurst = new PreAuthBurst();
     private final AutoQuarantine autoQuarantine = new AutoQuarantine();
     private final Quotas quotas = new Quotas();
+    private final Exfiltration exfiltration = new Exfiltration();
 
     public ShieldConfig toShieldConfig() {
         Set<String> mergedExactPaths = new LinkedHashSet<>(ShieldConfig.DEFAULT_HONEYPOT_EXACT_PATHS);
@@ -76,6 +78,15 @@ public class OpenShieldProperties {
             }
         }
 
+        List<ResourceExtractionRule> mappedExtractionRules = new ArrayList<>();
+        if (exfiltration.getPatterns() != null) {
+            for (ResourcePatternProperties p : exfiltration.getPatterns()) {
+                if (p.getPathRegex() != null && !p.getPathRegex().isBlank()) {
+                    mappedExtractionRules.add(new ResourceExtractionRule(p.getCategory(), p.getPathRegex()));
+                }
+            }
+        }
+
         return ShieldConfig.builder()
                 .enabled(enabled)
                 .mode(mode)
@@ -101,6 +112,11 @@ public class OpenShieldProperties {
                 .standardTierQuota(quotas.getStandard().toConfig())
                 .trustedTierQuota(quotas.getTrusted().toConfig())
                 .routeQuotaRules(mappedRoutes)
+                .exfiltrationEnabled(exfiltration.isEnabled())
+                .exfiltrationWindowSeconds(exfiltration.getWindowSeconds())
+                .exfiltrationMaxDistinctResources(exfiltration.getMaxDistinctResources())
+                .revokedSessionRetentionSeconds(exfiltration.getRevokedSessionRetentionSeconds())
+                .resourceExtractionRules(mappedExtractionRules)
                 .build();
     }
 
@@ -182,6 +198,10 @@ public class OpenShieldProperties {
 
     public Quotas getQuotas() {
         return quotas;
+    }
+
+    public Exfiltration getExfiltration() {
+        return exfiltration;
     }
 
     public static class Honeypot {
@@ -434,6 +454,75 @@ public class OpenShieldProperties {
 
         public void setDedicatedRefillPerSecond(double dedicatedRefillPerSecond) {
             this.dedicatedRefillPerSecond = dedicatedRefillPerSecond;
+        }
+    }
+
+    public static class Exfiltration {
+        private boolean enabled = true;
+        private int windowSeconds = 60;
+        private int maxDistinctResources = 30;
+        private long revokedSessionRetentionSeconds = 86_400L;
+        private List<ResourcePatternProperties> patterns = new ArrayList<>();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public int getWindowSeconds() {
+            return windowSeconds;
+        }
+
+        public void setWindowSeconds(int windowSeconds) {
+            this.windowSeconds = windowSeconds;
+        }
+
+        public int getMaxDistinctResources() {
+            return maxDistinctResources;
+        }
+
+        public void setMaxDistinctResources(int maxDistinctResources) {
+            this.maxDistinctResources = maxDistinctResources;
+        }
+
+        public long getRevokedSessionRetentionSeconds() {
+            return revokedSessionRetentionSeconds;
+        }
+
+        public void setRevokedSessionRetentionSeconds(long revokedSessionRetentionSeconds) {
+            this.revokedSessionRetentionSeconds = revokedSessionRetentionSeconds;
+        }
+
+        public List<ResourcePatternProperties> getPatterns() {
+            return patterns;
+        }
+
+        public void setPatterns(List<ResourcePatternProperties> patterns) {
+            this.patterns = patterns;
+        }
+    }
+
+    public static class ResourcePatternProperties {
+        private String category = "record";
+        private String pathRegex = "";
+
+        public String getCategory() {
+            return category;
+        }
+
+        public void setCategory(String category) {
+            this.category = category;
+        }
+
+        public String getPathRegex() {
+            return pathRegex;
+        }
+
+        public void setPathRegex(String pathRegex) {
+            this.pathRegex = pathRegex;
         }
     }
 }

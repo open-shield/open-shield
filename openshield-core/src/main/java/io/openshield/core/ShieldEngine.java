@@ -1,11 +1,15 @@
 package io.openshield.core;
 
+import io.openshield.core.internal.DistinctResourceTracker;
 import io.openshield.core.internal.HoneypotMatcher;
 import io.openshield.core.internal.QuarantineRegistry;
+import io.openshield.core.internal.RevokedSessionStore;
 import io.openshield.core.internal.ShieldMetricsRecorder;
 import io.openshield.core.internal.SlidingWindowCounter;
 import io.openshield.core.internal.TokenBucketStore;
 import io.openshield.core.privacy.PrivacyIpHasher;
+import io.openshield.core.telemetry.CompromisedSessionEvent;
+import io.openshield.core.telemetry.CompromisedSessionHandler;
 import io.openshield.core.telemetry.SecurityEvent;
 import io.openshield.core.telemetry.SecurityEventSink;
 import io.openshield.core.telemetry.SecurityEventType;
@@ -20,7 +24,8 @@ import java.util.Objects;
  * Core zero-latency decision engine for OpenShield:
  * <ul>
  *   <li>Module 1: Deception Honeypots, Path Traversal, Pre-Auth Burst Guard, Enumeration Auto-Quarantine</li>
- *   <li>Module 2: Cost-Weighted Token Buckets &amp; Cryptographic Trusted-Tier Immunity</li>
+ *   <li>Module 2: Cost-Weighted Token Buckets, Shared-Wi-Fi NAT Protection, Anti-Exfiltration DLP,
+ *       Instant Stateless Session Revocation &amp; User/Admin Compromise Alerts</li>
  * </ul>
  */
 public final class ShieldEngine {
@@ -35,21 +40,36 @@ public final class ShieldEngine {
     private final ShieldConfig config;
     private final Clock clock;
     private final SecurityEventSink eventSink;
+    private final CompromisedSessionHandler compromisedSessionHandler;
     private final PrivacyIpHasher ipHasher;
     private final HoneypotMatcher honeypotMatcher;
     private final QuarantineRegistry quarantineRegistry;
+    private final RevokedSessionStore revokedSessionStore;
     private final SlidingWindowCounter preAuthBurstCounter;
     private final SlidingWindowCounter suspiciousErrorCounter;
     private final TokenBucketStore tokenBucketStore;
+    private final DistinctResourceTracker distinctResourceTracker;
     private final ShieldMetricsRecorder metricsRecorder;
 
     public ShieldEngine(ShieldConfig config) {
-        this(config, SecurityEventSink.NO_OP, Clock.systemUTC());
+        this(config, SecurityEventSink.NO_OP, CompromisedSessionHandler.NO_OP, Clock.systemUTC());
     }
 
     public ShieldEngine(ShieldConfig config, SecurityEventSink eventSink, Clock clock) {
+        this(config, eventSink, CompromisedSessionHandler.NO_OP, clock);
+    }
+
+    public ShieldEngine(
+            ShieldConfig config,
+            SecurityEventSink eventSink,
+            CompromisedSessionHandler compromisedSessionHandler,
+            Clock clock
+    ) {
         this.config = Objects.requireNonNull(config, "config must not be null");
         this.eventSink = (eventSink == null) ? SecurityEventSink.NO_OP : eventSink;
+        this.compromisedSessionHandler = (compromisedSessionHandler == null)
+                ? CompromisedSessionHandler.NO_OP
+                : compromisedSessionHandler;
         this.clock = (clock == null) ? Clock.systemUTC() : clock;
         this.ipHasher = new PrivacyIpHasher(config.privacySaltSeed(), this.clock);
         this.honeypotMatcher = new HoneypotMatcher(
@@ -59,6 +79,10 @@ public final class ShieldEngine {
                 config.safeExcludedPaths()
         );
         this.quarantineRegistry = new QuarantineRegistry(config.maxTrackedActors());
+        this.revokedSessionStore = new RevokedSessionStore(
+                config.maxTrackedActors(),
+                config.revokedSessionRetentionSeconds()
+        );
         this.preAuthBurstCounter = new SlidingWindowCounter(
                 config.preAuthBurstWindowSeconds(),
                 config.maxTrackedActors()
@@ -68,6 +92,11 @@ public final class ShieldEngine {
                 config.maxTrackedActors()
         );
         this.tokenBucketStore = new TokenBucketStore(config.maxTrackedActors());
+        this.distinctResourceTracker = new DistinctResourceTracker(
+                config.exfiltrationWindowSeconds(),
+                config.exfiltrationMaxDistinctResources(),
+                config.maxTrackedActors()
+        );
         this.metricsRecorder = new ShieldMetricsRecorder(Instant.now(this.clock));
     }
 
@@ -79,20 +108,13 @@ public final class ShieldEngine {
         return metricsRecorder.snapshot(config.enabled(), config.mode(), Instant.now(clock));
     }
 
-    /**
-     * Stage 1 (Pre-Auth): evaluates Honeypots, Path Traversal, Pre-Auth bursts, and (when no Bearer
-     * credentials are being verified downstream) active IP quarantines.
-     */
     public ShieldDecision evaluateRequest(ShieldRequestContext context) {
         return evaluatePreAuth(context, false);
     }
 
     /**
-     * Stage 1 (Pre-Auth with optional deferred IP quarantine when a Bearer token is present).
-     * <p>
-     * Deferring IP quarantine check until after JWT verification ensures a verified
-     * {@link ActorTier#TRUSTED} professional (e.g., a doctor on a shared hospital Wi-Fi)
-     * is NEVER locked out if a guest on the same NAT IP triggered an IP quarantine.
+     * Stage 1 (Pre-Auth): drops revoked session tokens, Honeypots, Path Traversal, Pre-Auth bursts,
+     * and unauthenticated quarantined IPs in sub-millisecond time.
      */
     public ShieldDecision evaluatePreAuth(ShieldRequestContext context, boolean deferIpQuarantineToPostAuth) {
         if (!config.enabled() || context == null) {
@@ -106,8 +128,27 @@ public final class ShieldEngine {
         long nowMillis = clock.millis();
         String ipKey = ipActorKey(context.clientIp());
 
-        // 1. Check active quarantine unless deferred to Post-Auth for Bearer token role inspection
-        //    (already-verified TRUSTED actors are immune to shared-IP NAT quarantines).
+        // 0. Check if this specific Bearer/session token was revoked due to compromise!
+        //    Even if the caller has ROLE_DOCTOR, a revoked stolen token is IMMEDIATELY rejected (HTTP 401),
+        //    whereas a fresh re-login produces a new sessionFingerprint and works immediately!
+        if (context.sessionFingerprint() != null) {
+            RevokedSessionStore.RevokedSession revoked =
+                    revokedSessionStore.findIfRevoked(context.sessionFingerprint(), nowMillis);
+            if (revoked != null) {
+                ShieldDecision decision = ShieldDecision.violation(
+                        config.mode(),
+                        BlockReason.SESSION_REVOKED,
+                        401,
+                        revoked.remainingSeconds(nowMillis),
+                        1,
+                        revoked.matchedRule()
+                );
+                metricsRecorder.recordViolation(BlockReason.SESSION_REVOKED, !decision.allowed());
+                return decision;
+            }
+        }
+
+        // 1. Check active IP/user quarantine unless deferred to Post-Auth for Bearer token role inspection.
         if (!deferIpQuarantineToPostAuth && context.actorTier() != ActorTier.TRUSTED) {
             QuarantineRegistry.QuarantineEntry activeBan = quarantineRegistry.findActive(ipKey, nowMillis);
             if (activeBan == null && context.authenticatedActorId() != null) {
@@ -127,7 +168,9 @@ public final class ShieldEngine {
             }
         }
 
-        // 2. Inspect path traversal and honeypot traps (no legitimate user browser ever requests /.env or /../).
+        // 2. Inspect path traversal and honeypot traps.
+        //    CRITICAL: If a Honeypot/Traversal request carries a session token (even a Doctor's token!),
+        //    no legitimate UI button ever calls /.env -> that specific session token is COMPROMISED and revoked!
         HoneypotMatcher.MatchResult trap = honeypotMatcher.inspect(context.rawPath(), config.honeypotEnabled());
         if (trap.matched()) {
             QuarantineRegistry.QuarantineEntry ban = quarantineRegistry.quarantine(
@@ -138,6 +181,9 @@ public final class ShieldEngine {
                     trap.matchedRule(),
                     nowMillis
             );
+            if (context.sessionFingerprint() != null) {
+                revokeCompromisedSession(context, trap.reason(), 0, trap.matchedRule(), nowMillis);
+            }
             SecurityEventType eventType = (trap.reason() == BlockReason.PATH_TRAVERSAL)
                     ? SecurityEventType.PATH_TRAVERSAL_DETECTED
                     : SecurityEventType.HONEYPOT_TRIGGERED;
@@ -158,7 +204,7 @@ public final class ShieldEngine {
             return ShieldDecision.allow();
         }
 
-        // 3. Pre-Auth Sliding-Window Burst Guard (protects JWT verifier CPU from raw packet floods).
+        // 3. Pre-Auth Sliding-Window Burst Guard
         if (config.preAuthBurstEnabled() && context.actorTier() != ActorTier.TRUSTED) {
             SlidingWindowCounter.AcquireResult burst = preAuthBurstCounter.tryAcquire(
                     ipKey,
@@ -193,21 +239,27 @@ public final class ShieldEngine {
         return ShieldDecision.allow();
     }
 
-    /**
-     * Stage 2 (Post-Auth): runs after cryptographic JWT authentication has resolved {@link ActorTier}.
-     * Enforces deferred quarantines on non-trusted actors and evaluates Cost-Weighted Token Buckets.
-     */
     public QuotaDecision evaluatePostAuthQuota(ShieldRequestContext context) {
-        return evaluatePostAuthQuota(context, null, 0);
+        return evaluatePostAuthQuota(context, null, 0, null);
     }
 
-    /**
-     * Stage 2 (Post-Auth / Explicit Endpoint Cost Override, e.g. via {@code @ShieldQuota}).
-     */
     public QuotaDecision evaluatePostAuthQuota(
             ShieldRequestContext context,
             String explicitBucketName,
             int explicitCostOverride
+    ) {
+        return evaluatePostAuthQuota(context, explicitBucketName, explicitCostOverride, null);
+    }
+
+    /**
+     * Stage 2 (Post-Auth): verifies session revocation, enforces shared-Wi-Fi-safe quarantines,
+     * checks Distinct-Resource Anti-Exfiltration (DLP), and evaluates Cost-Weighted Token Buckets.
+     */
+    public QuotaDecision evaluatePostAuthQuota(
+            ShieldRequestContext context,
+            String explicitBucketName,
+            int explicitCostOverride,
+            String explicitProtectedResourceKey
     ) {
         if (!config.enabled() || context == null || "OPTIONS".equals(context.method())) {
             return new QuotaDecision(ShieldDecision.allow(), 0, 0);
@@ -217,8 +269,26 @@ public final class ShieldEngine {
         ActorTier tier = context.actorTier();
         String ipKey = ipActorKey(context.clientIp());
 
-        // 1. Verified TRUSTED roles (e.g. ROLE_DOCTOR, ROLE_ADMIN) bypass shared-IP NAT quarantines!
-        //    Non-trusted callers (anonymous or standard patients/free accounts) still respect quarantines.
+        // 0. Always check if this specific sessionFingerprint was revoked (applies to TRUSTED doctors too!)
+        if (context.sessionFingerprint() != null) {
+            RevokedSessionStore.RevokedSession revoked =
+                    revokedSessionStore.findIfRevoked(context.sessionFingerprint(), nowMillis);
+            if (revoked != null) {
+                ShieldDecision decision = ShieldDecision.violation(
+                        config.mode(),
+                        BlockReason.SESSION_REVOKED,
+                        401,
+                        revoked.remainingSeconds(nowMillis),
+                        1,
+                        revoked.matchedRule()
+                );
+                metricsRecorder.recordViolation(BlockReason.SESSION_REVOKED, !decision.allowed());
+                return new QuotaDecision(decision, 0, 0);
+            }
+        }
+
+        // 1. Non-trusted callers respect IP & user quarantines; verified TRUSTED doctors on shared
+        //    hospital/clinic Wi-Fi bypass a guest's IP quarantine!
         if (tier != ActorTier.TRUSTED) {
             QuarantineRegistry.QuarantineEntry activeBan = quarantineRegistry.findActive(ipKey, nowMillis);
             if (activeBan == null && context.authenticatedActorId() != null) {
@@ -238,22 +308,54 @@ public final class ShieldEngine {
             }
         }
 
-        if (!config.costQuotasEnabled() || honeypotMatcher.isSafeExcludedPath(context.rawPath())) {
+        if (honeypotMatcher.isSafeExcludedPath(context.rawPath())) {
             return new QuotaDecision(ShieldDecision.allow(), 0, 0);
         }
 
-        // 2. Resolve actor identity key (authenticated users are isolated by userId, NEVER lumped by shared clinic Wi-Fi IP!)
         String actorBaseKey = (context.authenticatedActorId() != null)
                 ? userActorKey(context.authenticatedActorId())
                 : ipKey;
 
-        // 3. Match route cost rule (or explicit @ShieldQuota override)
+        // 2. Anti-Exfiltration DLP: count DISTINCT protected records (e.g. distinct patient charts)
+        //    accessed per session/actor. Normal human work (many API calls on 3-8 charts) passes effortlessly;
+        //    malware scraping > maxDistinctResources charts triggers immediate session revocation & user alert!
+        if (config.exfiltrationEnabled()) {
+            String resourceKey = (explicitProtectedResourceKey != null && !explicitProtectedResourceKey.isBlank())
+                    ? explicitProtectedResourceKey.trim().toLowerCase(Locale.ROOT)
+                    : extractProtectedResourceKey(context.rawPath());
+            if (resourceKey != null) {
+                String sessionOrActorKey = (context.sessionFingerprint() != null)
+                        ? "dlp:sess:" + context.sessionFingerprint()
+                        : "dlp:" + actorBaseKey;
+                int distinctAccessed = distinctResourceTracker.recordAccessAndCountDistinct(
+                        sessionOrActorKey,
+                        resourceKey,
+                        nowMillis
+                );
+                if (distinctAccessed > config.exfiltrationMaxDistinctResources()) {
+                    distinctResourceTracker.reset(sessionOrActorKey);
+                    String rule = "dlp-distinct-resources:" + distinctAccessed + "/" + config.exfiltrationWindowSeconds() + "s";
+                    return handleSessionOrActorCompromise(
+                            context,
+                            BlockReason.EXFILTRATION_VELOCITY_EXCEEDED,
+                            distinctAccessed,
+                            rule,
+                            nowMillis
+                    );
+                }
+            }
+        }
+
+        if (!config.costQuotasEnabled()) {
+            return new QuotaDecision(ShieldDecision.allow(), 0, 0);
+        }
+
+        // 3. Evaluate Cost-Weighted Token Buckets
         RouteQuotaRule matchedRoute = findMatchingRouteRule(context.method(), context.rawPath());
         int cost = (explicitCostOverride > 0)
                 ? explicitCostOverride
                 : (matchedRoute != null ? matchedRoute.cost() : 1);
 
-        // 3a. If the route has a dedicated isolated bucket (e.g. public signup/lead form), evaluate it for non-trusted actors
         if (matchedRoute != null && matchedRoute.dedicatedBucket() != null && tier != ActorTier.TRUSTED) {
             TierQuotaConfig dedicated = matchedRoute.dedicatedBucket();
             String dedicatedKey = "route:" + matchedRoute.name() + ":" + actorBaseKey;
@@ -288,9 +390,10 @@ public final class ShieldEngine {
             }
         }
 
-        // 3b. Evaluate main tier Token Bucket
         TierQuotaConfig tierQuota = config.quotaForTier(tier);
-        String tierBucketKey = "tier:" + tier.name() + ":" + actorBaseKey;
+        String tierBucketKey = (tier == ActorTier.TRUSTED && context.sessionFingerprint() != null)
+                ? "tier:TRUSTED:sess:" + context.sessionFingerprint()
+                : "tier:" + tier.name() + ":" + actorBaseKey;
         TokenBucketStore.ConsumeResult tierRes = tokenBucketStore.tryConsume(
                 tierBucketKey,
                 tierQuota.capacity(),
@@ -305,19 +408,30 @@ public final class ShieldEngine {
                     : (matchedRoute != null ? matchedRoute.name() : "default");
             String rule = "tier-quota:" + tier.name().toLowerCase(Locale.ROOT) + ":" + ruleLabel + "(cost=" + cost + ")";
 
-            // TRUSTED tier with ALERT_ONLY: 100% guarantee to NEVER block human professionals!
-            if (tier == ActorTier.TRUSTED && config.trustedQuotaBehavior() == TrustedQuotaBehavior.ALERT_ONLY) {
-                metricsRecorder.recordViolation(BlockReason.TRUSTED_ANOMALY_OBSERVED, false);
-                emitEvent(
-                        SecurityEventType.TRUSTED_ACTOR_ANOMALY,
-                        BlockReason.TRUSTED_ANOMALY_OBSERVED,
-                        context,
-                        1,
-                        tierRes.retryAfterSeconds(),
-                        rule,
-                        nowMillis
-                );
-                return new QuotaDecision(ShieldDecision.allow(), tierRes.limitCapacity(), 0);
+            if (tier == ActorTier.TRUSTED) {
+                if (config.trustedQuotaBehavior() == TrustedQuotaBehavior.REVOKE_SESSION_AND_ALERT
+                        && context.sessionFingerprint() != null) {
+                    return handleSessionOrActorCompromise(
+                            context,
+                            BlockReason.COST_QUOTA_EXCEEDED,
+                            0,
+                            rule,
+                            nowMillis
+                    );
+                }
+                if (config.trustedQuotaBehavior() == TrustedQuotaBehavior.ALERT_ONLY) {
+                    metricsRecorder.recordViolation(BlockReason.TRUSTED_ANOMALY_OBSERVED, false);
+                    emitEvent(
+                            SecurityEventType.TRUSTED_ACTOR_ANOMALY,
+                            BlockReason.TRUSTED_ANOMALY_OBSERVED,
+                            context,
+                            1,
+                            tierRes.retryAfterSeconds(),
+                            rule,
+                            nowMillis
+                    );
+                    return new QuotaDecision(ShieldDecision.allow(), tierRes.limitCapacity(), 0);
+                }
             }
 
             ShieldDecision violation = ShieldDecision.violation(
@@ -344,11 +458,6 @@ public final class ShieldEngine {
         return new QuotaDecision(ShieldDecision.allow(), tierRes.limitCapacity(), tierRes.remainingTokens());
     }
 
-    /**
-     * Stage 3 (Post-Response): tracks 401/403/404 enumeration storms on non-trusted actors.
-     * Verified {@link ActorTier#TRUSTED} professionals are immune so stale bookmarks or
-     * revoked external files never quarantine a doctor or their clinic's shared Wi-Fi.
-     */
     public void recordResponseStatus(ShieldRequestContext context, int httpStatus) {
         if (!config.enabled() || !config.autoQuarantineEnabled() || context == null) {
             return;
@@ -412,6 +521,122 @@ public final class ShieldEngine {
             quarantineRegistry.pardon(key);
             suspiciousErrorCounter.reset(key);
         }
+    }
+
+    private QuotaDecision handleSessionOrActorCompromise(
+            ShieldRequestContext context,
+            BlockReason triggerReason,
+            int distinctResourcesAccessed,
+            String rule,
+            long nowMillis
+    ) {
+        if (context.sessionFingerprint() != null) {
+            revokeCompromisedSession(context, triggerReason, distinctResourcesAccessed, rule, nowMillis);
+            ShieldDecision decision = ShieldDecision.violation(
+                    config.mode(),
+                    BlockReason.SESSION_REVOKED,
+                    401,
+                    config.revokedSessionRetentionSeconds(),
+                    1,
+                    rule
+            );
+            metricsRecorder.recordViolation(triggerReason, !decision.allowed());
+            emitEvent(
+                    SecurityEventType.SESSION_COMPROMISED_REVOKED,
+                    triggerReason,
+                    context,
+                    1,
+                    config.revokedSessionRetentionSeconds(),
+                    rule,
+                    nowMillis
+            );
+            return new QuotaDecision(decision, 0, 0);
+        }
+
+        // Anonymous or tokenless scraping fallback -> standard quarantine
+        String key = (context.authenticatedActorId() != null)
+                ? userActorKey(context.authenticatedActorId())
+                : ipActorKey(context.clientIp());
+        QuarantineRegistry.QuarantineEntry ban = quarantineRegistry.quarantine(
+                key,
+                triggerReason,
+                config.autoQuarantineBaseBanSeconds(),
+                config.autoQuarantineMaxBanSeconds(),
+                rule,
+                nowMillis
+        );
+        ShieldDecision decision = ShieldDecision.violation(
+                config.mode(),
+                triggerReason,
+                403,
+                ban.lastBanDurationSeconds(),
+                ban.strikeCount(),
+                rule
+        );
+        metricsRecorder.recordViolation(triggerReason, !decision.allowed());
+        emitEvent(
+                SecurityEventType.EXFILTRATION_DETECTED,
+                triggerReason,
+                context,
+                ban.strikeCount(),
+                ban.lastBanDurationSeconds(),
+                rule,
+                nowMillis
+        );
+        return new QuotaDecision(decision, 0, 0);
+    }
+
+    private void revokeCompromisedSession(
+            ShieldRequestContext context,
+            BlockReason triggerReason,
+            int distinctResourcesAccessed,
+            String rule,
+            long nowMillis
+    ) {
+        boolean newlyRevoked = revokedSessionStore.revokeOnce(
+                context.sessionFingerprint(),
+                triggerReason,
+                rule,
+                nowMillis
+        );
+        if (!newlyRevoked) {
+            return;
+        }
+        String rawIdentity = (context.authenticatedActorId() != null)
+                ? context.clientIp() + "|" + context.authenticatedActorId()
+                : context.clientIp();
+        CompromisedSessionEvent alert = new CompromisedSessionEvent(
+                Instant.ofEpochMilli(nowMillis),
+                context.authenticatedActorId(),
+                context.actorTier(),
+                context.sessionFingerprint(),
+                ipHasher.anonymize(rawIdentity),
+                triggerReason,
+                SecurityEvent.sanitizePathForTelemetry(context.rawPath()),
+                distinctResourcesAccessed,
+                rule,
+                config.mode() == ShieldMode.ENFORCE
+        );
+        try {
+            compromisedSessionHandler.onSessionCompromised(alert);
+        } catch (RuntimeException ignored) {
+            // Notification handler failures must never crash the request thread.
+        }
+    }
+
+    private String extractProtectedResourceKey(String rawPath) {
+        if (config.resourceExtractionRules().isEmpty() || rawPath == null) {
+            return null;
+        }
+        int qIdx = rawPath.indexOf('?');
+        String cleanPath = (qIdx >= 0) ? rawPath.substring(0, qIdx) : rawPath;
+        for (ResourceExtractionRule rule : config.resourceExtractionRules()) {
+            String key = rule.extractResourceKey(cleanPath);
+            if (key != null) {
+                return key;
+            }
+        }
+        return null;
     }
 
     private RouteQuotaRule findMatchingRouteRule(String method, String rawPath) {

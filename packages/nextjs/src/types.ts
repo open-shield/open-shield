@@ -2,7 +2,10 @@ export type ShieldMode = "enforce" | "observe";
 
 export type ActorTier = "ANONYMOUS" | "STANDARD" | "TRUSTED";
 
-export type TrustedQuotaBehavior = "alert_only" | "enforce";
+export type TrustedQuotaBehavior =
+  | "revoke_session_and_alert"
+  | "alert_only"
+  | "enforce";
 
 export type BlockReason =
   | "NONE"
@@ -12,6 +15,8 @@ export type BlockReason =
   | "PRE_AUTH_BURST"
   | "ENUMERATION_THRESHOLD"
   | "COST_QUOTA_EXCEEDED"
+  | "EXFILTRATION_VELOCITY_EXCEEDED"
+  | "SESSION_REVOKED"
   | "TRUSTED_ANOMALY_OBSERVED";
 
 export type SecurityEventType =
@@ -20,6 +25,8 @@ export type SecurityEventType =
   | "PRE_AUTH_BURST_EXCEEDED"
   | "ENUMERATION_QUARANTINED"
   | "COST_QUOTA_EXCEEDED"
+  | "EXFILTRATION_DETECTED"
+  | "SESSION_COMPROMISED_REVOKED"
   | "TRUSTED_ACTOR_ANOMALY";
 
 export type IpResolutionStrategy =
@@ -38,6 +45,25 @@ export interface RouteQuotaRule {
   readonly pathPrefix: string;
   readonly cost: number;
   readonly dedicatedBucket?: TierQuotaConfig;
+}
+
+export interface ResourceExtractionPattern {
+  readonly category: string;
+  /** Regex with at least 1 capturing group for the individual record ID */
+  readonly pathRegex: RegExp;
+}
+
+export interface CompromisedSessionEvent {
+  readonly timestamp: string;
+  readonly actorId: string | null;
+  readonly actorTier: ActorTier;
+  readonly sessionFingerprint: string;
+  readonly actorHash: string;
+  readonly triggerReason: BlockReason;
+  readonly sanitizedPath: string;
+  readonly distinctResourcesAccessed: number;
+  readonly matchedRule: string;
+  readonly sessionRevoked: boolean;
 }
 
 export interface SecurityEvent {
@@ -90,6 +116,7 @@ export interface NextShieldOptions {
   readonly privacySaltSeed?: string;
   readonly clock?: () => number;
   readonly onEvent?: (event: SecurityEvent) => void;
+  readonly onSessionCompromised?: (event: CompromisedSessionEvent) => void;
   readonly honeypot?: {
     readonly enabled?: boolean;
     readonly banSeconds?: number;
@@ -116,5 +143,12 @@ export interface NextShieldOptions {
     readonly standard?: TierQuotaConfig;
     readonly trusted?: TierQuotaConfig;
     readonly routes?: readonly RouteQuotaRule[];
+  };
+  readonly exfiltration?: {
+    readonly enabled?: boolean;
+    readonly windowSeconds?: number;
+    readonly maxDistinctResources?: number;
+    readonly revokedSessionRetentionSeconds?: number;
+    readonly patterns?: readonly ResourceExtractionPattern[];
   };
 }

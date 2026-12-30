@@ -1,6 +1,7 @@
 package io.openshield.core;
 
 import io.openshield.core.internal.BoundedTtlStore;
+import io.openshield.core.telemetry.CompromisedSessionEvent;
 import io.openshield.core.telemetry.SecurityEvent;
 import io.openshield.core.telemetry.SecurityEventType;
 import org.junit.jupiter.api.Test;
@@ -316,5 +317,73 @@ class ShieldEngineTest {
         assertEquals(50, engine.evaluatePostAuthQuota(bookingReq).remainingTokens());
         assertEquals(0, engine.evaluatePostAuthQuota(bookingReq).remainingTokens());
         assertFalse(engine.evaluatePostAuthQuota(bookingReq).decision().allowed());
+    }
+
+    @Test
+    void stolenDoctorSessionScrapingDistinctRecordsOrHittingHoneypotIsKilledWhileFreshReloginWorksImmediately() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-30T11:00:00Z"));
+        List<CompromisedSessionEvent> alerts = new ArrayList<>();
+        ShieldConfig config = ShieldConfig.builder()
+                .mode(ShieldMode.ENFORCE)
+                .trustedQuotaBehavior(TrustedQuotaBehavior.REVOKE_SESSION_AND_ALERT)
+                .exfiltrationEnabled(true)
+                .exfiltrationWindowSeconds(60)
+                .exfiltrationMaxDistinctResources(5)
+                .resourceExtractionRules(List.of(
+                        new ResourceExtractionRule("patient", "^/api/v1/patients/([a-z0-9-]+)(?:/|$)")
+                ))
+                .build();
+        ShieldEngine engine = new ShieldEngine(config, SecurityEvent -> {
+        }, alerts::add, clock);
+
+        // 1. Fast human doctor makes 60 API calls across 3 open patient tabs (p-1, p-2, p-3) -> 0 blocks!
+        for (int i = 0; i < 60; i++) {
+            String pid = "p-" + ((i % 3) + 1);
+            ShieldRequestContext humanTabCall = ShieldRequestContext.trustedSession(
+                    "GET", "/api/v1/patients/" + pid + "/notes", "203.0.113.10", "doctor-mario", "sfp_clean_human");
+            assertTrue(engine.evaluatePostAuthQuota(humanTabCall).decision().allowed());
+        }
+        assertTrue(alerts.isEmpty(), "Normal heavy work on 3 patients must never fire compromise alert");
+
+        // 2. Malware steals Token_A ("sfp_stolen_A") and scrapes 6 DISTINCT patient charts in 60s
+        for (int p = 1; p <= 5; p++) {
+            ShieldRequestContext scrape = ShieldRequestContext.trustedSession(
+                    "GET", "/api/v1/patients/victim-" + p, "198.51.100.250", "doctor-mario", "sfp_stolen_A");
+            assertTrue(engine.evaluatePostAuthQuota(scrape).decision().allowed());
+        }
+
+        // 6th distinct patient triggers instant session kill (401 SESSION_REVOKED) + user/admin alert!
+        ShieldRequestContext scrape6 = ShieldRequestContext.trustedSession(
+                "GET", "/api/v1/patients/victim-6", "198.51.100.250", "doctor-mario", "sfp_stolen_A");
+        ShieldEngine.QuotaDecision killed = engine.evaluatePostAuthQuota(scrape6);
+        assertFalse(killed.decision().allowed());
+        assertEquals(BlockReason.SESSION_REVOKED, killed.decision().reason());
+        assertEquals(401, killed.decision().httpStatus());
+
+        assertEquals(1, alerts.size());
+        assertEquals("doctor-mario", alerts.getFirst().actorId());
+        assertEquals(BlockReason.EXFILTRATION_VELOCITY_EXCEEDED, alerts.getFirst().triggerReason());
+        assertEquals(6, alerts.getFirst().distinctResourcesAccessed());
+
+        // Stolen Token_A is now permanently dead even at Stage 1 Pre-Auth!
+        assertFalse(engine.evaluatePreAuth(scrape6, true).allowed());
+
+        // 3. Real Doctor Mario re-authenticates 3 seconds later with Google -> gets fresh Token_B ("sfp_fresh_B") -> works immediately!
+        clock.advanceSeconds(3);
+        ShieldRequestContext freshRelogin = ShieldRequestContext.trustedSession(
+                "GET", "/api/v1/patients/p-1/notes", "203.0.113.10", "doctor-mario", "sfp_fresh_B");
+        assertTrue(engine.evaluatePreAuth(freshRelogin, true).allowed());
+        assertTrue(engine.evaluatePostAuthQuota(freshRelogin).decision().allowed());
+
+        // 4. If someone touches /.env WITH a doctor's token ("sfp_compromised_trap"), that token is ALSO revoked!
+        ShieldRequestContext trapWithDoctorToken = ShieldRequestContext.trustedSession(
+                "GET", "/.env", "203.0.113.10", "doctor-mario", "sfp_compromised_trap");
+        assertFalse(engine.evaluatePreAuth(trapWithDoctorToken, true).allowed());
+        ShieldRequestContext reuseTrapToken = ShieldRequestContext.trustedSession(
+                "GET", "/api/v1/patients/p-1", "203.0.113.10", "doctor-mario", "sfp_compromised_trap");
+        ShieldDecision revokedAtPreAuth = engine.evaluatePreAuth(reuseTrapToken, true);
+        assertFalse(revokedAtPreAuth.allowed());
+        assertEquals(BlockReason.SESSION_REVOKED, revokedAtPreAuth.reason());
+        assertEquals(401, revokedAtPreAuth.httpStatus());
     }
 }

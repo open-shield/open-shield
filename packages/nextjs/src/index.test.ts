@@ -5,8 +5,9 @@ import {
   createCspReportGuard,
   createNegativeLookupGuard,
   createNextShield,
+  fingerprintToken,
 } from "./index.js";
-import type { SecurityEvent } from "./types.js";
+import type { CompromisedSessionEvent, SecurityEvent } from "./types.js";
 
 describe("@openshield/nextjs", () => {
   it("blocks honeypot scanners, defeats X-Forwarded-For spoofing, and records sanitized telemetry", async () => {
@@ -235,5 +236,70 @@ describe("@openshield/nextjs", () => {
       ).toBe(true);
     }
     expect(events.some((e) => e.type === "TRUSTED_ACTOR_ANOMALY" && !e.enforced)).toBe(true);
+  });
+
+  it("revokes stolen doctor session on distinct-patient DLP scraping while letting fresh re-login work", () => {
+    const alerts: CompromisedSessionEvent[] = [];
+    const shield = createNextShield({
+      onEvent: () => {},
+      onSessionCompromised: (ev) => alerts.push(ev),
+      exfiltration: {
+        enabled: true,
+        windowSeconds: 60,
+        maxDistinctResources: 4,
+        patterns: [{ category: "patient", pathRegex: /^\/doctor\/patients\/([a-z0-9-]+)(?:\/|$)/ }],
+      },
+    });
+
+    const stolenFp = fingerprintToken("jwt-stolen-token-A")!;
+    const freshFp = fingerprintToken("jwt-fresh-relogin-token-B")!;
+
+    // 30 calls on 2 open patient tabs -> allowed
+    for (let i = 0; i < 30; i++) {
+      const pid = i % 2 === 0 ? "pat-a" : "pat-b";
+      expect(
+        shield.engine.evaluatePostAuthQuota(
+          "GET",
+          `/doctor/patients/${pid}/notes`,
+          "203.0.113.10",
+          "doc-mario",
+          "TRUSTED",
+          0,
+          stolenFp,
+        ).decision.allowed,
+      ).toBe(true);
+    }
+
+    // Malware scrapes 3 more distinct charts (total 5 > max 4) -> 401 SESSION_REVOKED + alert!
+    shield.engine.evaluatePostAuthQuota("GET", "/doctor/patients/pat-c", "203.0.113.10", "doc-mario", "TRUSTED", 0, stolenFp);
+    shield.engine.evaluatePostAuthQuota("GET", "/doctor/patients/pat-d", "203.0.113.10", "doc-mario", "TRUSTED", 0, stolenFp);
+    const killed = shield.engine.evaluatePostAuthQuota(
+      "GET",
+      "/doctor/patients/pat-e",
+      "203.0.113.10",
+      "doc-mario",
+      "TRUSTED",
+      0,
+      stolenFp,
+    );
+    expect(killed.decision.allowed).toBe(false);
+    expect(killed.decision.httpStatus).toBe(401);
+    expect(killed.decision.reason).toBe("SESSION_REVOKED");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.actorId).toBe("doc-mario");
+    expect(alerts[0]?.distinctResourcesAccessed).toBe(5);
+
+    // Real doctor re-authenticates with freshFp -> works immediately!
+    expect(
+      shield.engine.evaluatePostAuthQuota(
+        "GET",
+        "/doctor/patients/pat-a/notes",
+        "203.0.113.10",
+        "doc-mario",
+        "TRUSTED",
+        0,
+        freshFp,
+      ).decision.allowed,
+    ).toBe(true);
   });
 });

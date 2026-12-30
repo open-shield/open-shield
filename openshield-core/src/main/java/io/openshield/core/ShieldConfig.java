@@ -4,7 +4,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Immutable configuration for {@link ShieldEngine} (Modules 1 & 2).
+ * Immutable configuration for {@link ShieldEngine} (Modules 1 &amp; 2 + Anti-Exfiltration Session Kill).
  */
 public record ShieldConfig(
         boolean enabled,
@@ -31,6 +31,11 @@ public record ShieldConfig(
         TierQuotaConfig standardTierQuota,
         TierQuotaConfig trustedTierQuota,
         List<RouteQuotaRule> routeQuotaRules,
+        boolean exfiltrationEnabled,
+        int exfiltrationWindowSeconds,
+        int exfiltrationMaxDistinctResources,
+        long revokedSessionRetentionSeconds,
+        List<ResourceExtractionRule> resourceExtractionRules,
         String privacySaltSeed
 ) {
 
@@ -133,11 +138,17 @@ public record ShieldConfig(
         private long autoQuarantineMaxBanSeconds = 86_400L;
 
         private boolean costQuotasEnabled = true;
-        private TrustedQuotaBehavior trustedQuotaBehavior = TrustedQuotaBehavior.ALERT_ONLY;
+        private TrustedQuotaBehavior trustedQuotaBehavior = TrustedQuotaBehavior.REVOKE_SESSION_AND_ALERT;
         private TierQuotaConfig anonymousTierQuota = DEFAULT_ANONYMOUS_QUOTA;
         private TierQuotaConfig standardTierQuota = DEFAULT_STANDARD_QUOTA;
         private TierQuotaConfig trustedTierQuota = DEFAULT_TRUSTED_QUOTA;
         private List<RouteQuotaRule> routeQuotaRules = List.of();
+
+        private boolean exfiltrationEnabled = true;
+        private int exfiltrationWindowSeconds = 60;
+        private int exfiltrationMaxDistinctResources = 30;
+        private long revokedSessionRetentionSeconds = 86_400L;
+        private List<ResourceExtractionRule> resourceExtractionRules = List.of();
 
         private String privacySaltSeed = "";
 
@@ -245,7 +256,7 @@ public record ShieldConfig(
         }
 
         public Builder trustedQuotaBehavior(TrustedQuotaBehavior behavior) {
-            this.trustedQuotaBehavior = (behavior == null) ? TrustedQuotaBehavior.ALERT_ONLY : behavior;
+            this.trustedQuotaBehavior = (behavior == null) ? TrustedQuotaBehavior.REVOKE_SESSION_AND_ALERT : behavior;
             return this;
         }
 
@@ -273,6 +284,33 @@ public record ShieldConfig(
         public Builder routeQuotaRules(List<RouteQuotaRule> rules) {
             if (rules != null) {
                 this.routeQuotaRules = List.copyOf(rules);
+            }
+            return this;
+        }
+
+        public Builder exfiltrationEnabled(boolean exfiltrationEnabled) {
+            this.exfiltrationEnabled = exfiltrationEnabled;
+            return this;
+        }
+
+        public Builder exfiltrationWindowSeconds(int windowSeconds) {
+            this.exfiltrationWindowSeconds = Math.max(5, windowSeconds);
+            return this;
+        }
+
+        public Builder exfiltrationMaxDistinctResources(int maxDistinctResources) {
+            this.exfiltrationMaxDistinctResources = Math.max(3, maxDistinctResources);
+            return this;
+        }
+
+        public Builder revokedSessionRetentionSeconds(long retentionSeconds) {
+            this.revokedSessionRetentionSeconds = Math.max(300L, retentionSeconds);
+            return this;
+        }
+
+        public Builder resourceExtractionRules(List<ResourceExtractionRule> rules) {
+            if (rules != null) {
+                this.resourceExtractionRules = List.copyOf(rules);
             }
             return this;
         }
@@ -309,6 +347,11 @@ public record ShieldConfig(
                     standardTierQuota,
                     trustedTierQuota,
                     routeQuotaRules,
+                    exfiltrationEnabled,
+                    exfiltrationWindowSeconds,
+                    exfiltrationMaxDistinctResources,
+                    revokedSessionRetentionSeconds,
+                    resourceExtractionRules,
                     privacySaltSeed
             );
         }

@@ -1,5 +1,6 @@
 package io.openshield.spring;
 
+import io.openshield.core.ActorTier;
 import io.openshield.core.ShieldDecision;
 import io.openshield.core.ShieldEngine;
 import io.openshield.core.ShieldRequestContext;
@@ -13,12 +14,6 @@ import java.io.IOException;
 
 /**
  * Stage 1 (Pre-Auth) Servlet filter running ahead of Spring Security.
- * <p>
- * Drops Honeypot scanners, Path Traversal payloads, Pre-Auth bursts, and unauthenticated
- * quarantined IPs in sub-millisecond time. When a request carries a bounded {@code Bearer}
- * token, IP quarantine evaluation is deferred to {@link OpenShieldQuotaInterceptor} so
- * verified {@code TRUSTED} professionals (e.g., doctors on shared clinic/hospital Wi-Fi)
- * are never locked out by a guest's IP ban.
  */
 public class OpenShieldFilter extends OncePerRequestFilter {
 
@@ -27,8 +22,7 @@ public class OpenShieldFilter extends OncePerRequestFilter {
     static final String ATTR_VERIFIED_CONTEXT = "openshield.verified_context";
     static final String ATTR_CLIENT_IP = "openshield.client_ip";
     static final String ATTR_RAW_PATH = "openshield.raw_path";
-
-    private static final int MAX_BEARER_HEADER_LENGTH = 8192;
+    static final String ATTR_SESSION_FINGERPRINT = "openshield.session_fp";
 
     private final ShieldEngine engine;
     private final TrustedClientIpResolver ipResolver;
@@ -46,17 +40,24 @@ public class OpenShieldFilter extends OncePerRequestFilter {
     ) throws ServletException, IOException {
         String rawPath = extractRawPath(request);
         String clientIp = ipResolver.resolve(request);
+        String sessionFp = SessionFingerprintExtractor.extractBearerFingerprint(request);
+
         request.setAttribute(ATTR_CLIENT_IP, clientIp);
         request.setAttribute(ATTR_RAW_PATH, rawPath);
+        if (sessionFp != null) {
+            request.setAttribute(ATTR_SESSION_FINGERPRINT, sessionFp);
+        }
 
-        boolean hasCandidateBearerToken = hasBoundedBearerHeader(request);
-        ShieldRequestContext preContext = ShieldRequestContext.anonymous(
+        ShieldRequestContext preContext = new ShieldRequestContext(
                 request.getMethod(),
                 rawPath,
-                clientIp
+                clientIp,
+                null,
+                ActorTier.ANONYMOUS,
+                sessionFp
         );
 
-        ShieldDecision decision = engine.evaluatePreAuth(preContext, hasCandidateBearerToken);
+        ShieldDecision decision = engine.evaluatePreAuth(preContext, sessionFp != null);
         if (!decision.allowed()) {
             ProblemResponseWriter.writeBlocked(response, decision);
             return;
@@ -74,14 +75,6 @@ public class OpenShieldFilter extends OncePerRequestFilter {
                 : preContext;
 
         engine.recordResponseStatus(postContext, response.getStatus());
-    }
-
-    private static boolean hasBoundedBearerHeader(HttpServletRequest request) {
-        String auth = request.getHeader("Authorization");
-        if (auth == null || auth.length() < 16 || auth.length() > MAX_BEARER_HEADER_LENGTH) {
-            return false;
-        }
-        return auth.regionMatches(true, 0, "Bearer ", 0, 7);
     }
 
     static String extractRawPath(HttpServletRequest request) {
