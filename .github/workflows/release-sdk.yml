@@ -54,7 +54,7 @@ jobs:
           cp openshield-core/target/openshield-core-*.jar dist-release/
           cp openshield-spring-boot-starter/target/openshield-spring-boot-starter-*.jar dist-release/
 
-      - name: Build, Pack & Publish @openshield/nextjs
+      - name: Build, Pack & Publish @open-shield/nextjs
         working-directory: packages/nextjs
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -65,10 +65,10 @@ jobs:
           TARBALL=$(npm pack --silent | tail -n 1)
           cp "$TARBALL" ../../dist-release/
           if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "Publishing @openshield/nextjs to public npm registry with SLSA provenance..."
+            echo "Publishing @open-shield/nextjs to public npm registry with SLSA provenance..."
             npm publish --provenance --access public
           else
-            echo "::notice title=NPM_TOKEN not configured yet::Skipping npmjs.org registry upload. Configure NPM_TOKEN in GitHub Repository Secrets to auto-publish @openshield/nextjs on npmjs.com. The installable tarball ($TARBALL) is attached to the GitHub Release."
+            echo "::notice title=NPM_TOKEN not configured yet::Skipping npmjs.org registry upload. Configure NPM_TOKEN in GitHub Repository Secrets to auto-publish @open-shield/nextjs on npmjs.com. The installable tarball ($TARBALL) is attached to the GitHub Release."
           fi
 
       - name: Generate SHA-256 Checksums & Publish GitHub Release
