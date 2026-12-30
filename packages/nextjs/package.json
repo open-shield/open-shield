@@ -1,6 +1,6 @@
 {
   "name": "@openshield/nextjs",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Plug-and-play runtime application security shield for Next.js App Router (proxy, honeypots, sliding-window burst guard, auto-quarantine, negative-cache lookup armor, and security headers).",
   "type": "module",
   "main": "./dist/index.js",

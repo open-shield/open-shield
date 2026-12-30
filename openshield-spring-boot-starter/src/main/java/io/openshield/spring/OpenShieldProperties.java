@@ -36,6 +36,7 @@ public class OpenShieldProperties {
     private final Browser browser = new Browser();
     private final Form form = new Form();
     private final Ai ai = new Ai();
+    private final ControlPlane controlPlane = new ControlPlane();
 
     public ShieldConfig toShieldConfig() {
         Set<String> mergedExactPaths = new LinkedHashSet<>(ShieldConfig.DEFAULT_HONEYPOT_EXACT_PATHS);
@@ -217,6 +218,10 @@ public class OpenShieldProperties {
 
     public Ai getAi() {
         return ai;
+    }
+
+    public ControlPlane getControlPlane() {
+        return controlPlane;
     }
 
     public static class Honeypot {
@@ -655,6 +660,45 @@ public class OpenShieldProperties {
 
         public void setMaxGlobalDailyMicros(long maxGlobalDailyMicros) {
             this.maxGlobalDailyMicros = maxGlobalDailyMicros;
+        }
+    }
+
+    public static class ControlPlane {
+        private String endpointUrl = "";
+        private String projectId = "default-saas";
+        private String apiKey = "";
+        private String hmacSecret = "";
+
+        public String getEndpointUrl() {
+            return endpointUrl;
+        }
+
+        public void setEndpointUrl(String endpointUrl) {
+            this.endpointUrl = endpointUrl;
+        }
+
+        public String getProjectId() {
+            return projectId;
+        }
+
+        public void setProjectId(String projectId) {
+            this.projectId = projectId;
+        }
+
+        public String getApiKey() {
+            return apiKey;
+        }
+
+        public void setApiKey(String apiKey) {
+            this.apiKey = apiKey;
+        }
+
+        public String getHmacSecret() {
+            return hmacSecret;
+        }
+
+        public void setHmacSecret(String hmacSecret) {
+            this.hmacSecret = hmacSecret;
         }
     }
 }

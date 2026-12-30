@@ -423,7 +423,9 @@ const STRIKE_RETENTION_MS = 24 * 3600 * 1000;
 
 export class ShieldEngine {
   private readonly enabled: boolean;
-  private readonly mode: ShieldMode;
+  private mode: ShieldMode;
+  private underAttackLockdown = false;
+  private readonly allowlistedIpSet = new Set<string>();
   private readonly clock: () => number;
   private readonly onEvent?: (event: SecurityEvent) => void;
   private readonly onSessionCompromised?: (event: CompromisedSessionEvent) => void;
@@ -588,7 +590,7 @@ export class ShieldEngine {
       }
     }
 
-    if (!deferIpQuarantineToPostAuth) {
+    if (!deferIpQuarantineToPostAuth && !this.isAllowlistedIp(clientIp)) {
       const active = this.quarantines.get(ipKey, now);
       if (active && active.untilMillis > now) {
         const remaining = Math.max(1, Math.ceil((active.untilMillis - now) / 1000));
@@ -644,10 +646,13 @@ export class ShieldEngine {
       return ALLOW_DECISION;
     }
 
-    if (this.preAuthBurstEnabled) {
-      const burst = this.burstCounter.tryAcquire(ipKey, this.preAuthBurstMax, 1, now);
+    if (this.preAuthBurstEnabled && !this.isAllowlistedIp(clientIp)) {
+      const effectiveBurstMax = this.underAttackLockdown
+        ? Math.max(10, Math.floor(this.preAuthBurstMax / 4))
+        : this.preAuthBurstMax;
+      const burst = this.burstCounter.tryAcquire(ipKey, effectiveBurstMax, 1, now);
       if (!burst.allowed) {
-        const rule = `pre-auth-burst:${this.preAuthBurstMax}/${this.preAuthBurstWindowSec}s`;
+        const rule = `pre-auth-burst:${effectiveBurstMax}/${this.preAuthBurstWindowSec}s`;
         const decision = this.makeViolation("PRE_AUTH_BURST", 429, burst.retryAfterSeconds, 1, rule);
         this.emit(
           "PRE_AUTH_BURST_EXCEEDED",
@@ -697,7 +702,7 @@ export class ShieldEngine {
       }
     }
 
-    if (tier !== "TRUSTED") {
+    if (tier !== "TRUSTED" && !this.isAllowlistedIp(clientIp)) {
       const activeIp = this.quarantines.get(ipKey, now);
       const activeUsr = actorId ? this.quarantines.get(`usr:${actorId}`, now) : undefined;
       const active =
@@ -972,6 +977,62 @@ export class ShieldEngine {
     const key = `ip:${clientIp.trim()}`;
     this.quarantines.delete(key);
     this.errorCounter.reset(key);
+  }
+
+  currentMode(): ShieldMode {
+    return this.mode;
+  }
+
+  setRuntimeMode(nextMode: ShieldMode): void {
+    if (nextMode === "enforce" || nextMode === "observe") {
+      this.mode = nextMode;
+    }
+  }
+
+  isUnderAttackLockdown(): boolean {
+    return this.underAttackLockdown;
+  }
+
+  setUnderAttackLockdown(active: boolean): void {
+    this.underAttackLockdown = Boolean(active);
+  }
+
+  allowlistIp(clientIp: string): void {
+    if (!clientIp?.trim()) return;
+    const trimmed = clientIp.trim();
+    this.allowlistedIpSet.add(trimmed);
+    this.pardonIp(trimmed);
+  }
+
+  removeAllowlistedIp(clientIp: string): void {
+    if (!clientIp?.trim()) return;
+    this.allowlistedIpSet.delete(clientIp.trim());
+  }
+
+  allowlistedIps(): string[] {
+    return [...this.allowlistedIpSet];
+  }
+
+  isAllowlistedIp(clientIp: string | null | undefined): boolean {
+    return Boolean(clientIp && this.allowlistedIpSet.has(clientIp.trim()));
+  }
+
+  manualQuarantineIp(clientIp: string, banSeconds = 3600, reasonLabel = "manual-ban"): void {
+    if (!clientIp?.trim()) return;
+    const trimmed = clientIp.trim();
+    this.allowlistedIpSet.delete(trimmed);
+    const effectiveSec = Math.max(60, banSeconds);
+    const now = this.clock();
+    const rule = `manual-ban:${reasonLabel.trim() || "operator"}`;
+    this.quarantineActor(
+      `ip:${trimmed}`,
+      "QUARANTINED",
+      effectiveSec,
+      Math.max(effectiveSec, this.autoQuarantineMaxBanSec),
+      rule,
+      now,
+    );
+    this.emit("ENUMERATION_QUARANTINED", "QUARANTINED", "MANUAL_BAN", "/control-plane/block", trimmed, 1, effectiveSec, rule, now);
   }
 
   reportModuleViolation(

@@ -8,6 +8,7 @@ export * from "./cspReportGuard.js";
 export * from "./negativeLookupGuard.js";
 export * from "./formShield.js";
 export * from "./aiShield.js";
+export * from "./controlPlane.js";
 export { ShieldEngine, resolveTrustedClientIp, fingerprintToken } from "./engine.js";
 
 export const HEADER_SHIELD_OBSERVED = "X-OpenShield-Observed";
@@ -150,7 +151,7 @@ export function createNextShield(options: NextShieldOptions = {}) {
         }
 
         if (
-          blockCrossSiteMutations &&
+          (blockCrossSiteMutations || engine.isUnderAttackLockdown()) &&
           !rawPath.startsWith("/api/v1/webhooks/") &&
           !rawPath.startsWith("/api/webhooks/") &&
           isDisallowedCrossSiteMutation(request.method, request.headers, allowedCrossSiteOrigins)

@@ -163,6 +163,10 @@ public final class AiWalletShield {
         return globalDailySpendMicros.get();
     }
 
+    public long maxGlobalDailyMicros() {
+        return maxGlobalDailyMicros;
+    }
+
     private LocalDate rotateGlobalDayIfNeeded() {
         LocalDate today = LocalDate.now(clock.withZone(ZoneOffset.UTC));
         if (!today.equals(currentGlobalUtcDay)) {

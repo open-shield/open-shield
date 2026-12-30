@@ -103,8 +103,8 @@ public class OpenShieldFilter extends OncePerRequestFilter {
             decision = scannerDecision;
         }
 
-        // Module 3B: Optional W3C Sec-Fetch-Site cross-site mutation CSRF guard
-        if (blockCrossSiteMutations
+        // Module 3B: Optional W3C Sec-Fetch-Site cross-site mutation CSRF guard (auto-enabled in Under-Attack Lockdown)
+        if ((blockCrossSiteMutations || engine.isUnderAttackLockdown())
                 && !rawPath.startsWith("/api/v1/webhooks/")
                 && browserInspector.isDisallowedCrossSiteMutation(
                         request.getMethod(),

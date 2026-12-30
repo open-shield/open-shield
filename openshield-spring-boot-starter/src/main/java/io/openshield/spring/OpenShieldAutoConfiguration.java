@@ -3,6 +3,8 @@ package io.openshield.spring;
 import io.openshield.core.ShieldEngine;
 import io.openshield.core.ai.AiPromptShield;
 import io.openshield.core.ai.AiWalletShield;
+import io.openshield.core.controlplane.ControlPlaneManager;
+import io.openshield.core.controlplane.ControlPlaneSyncClient;
 import io.openshield.core.form.BrowserSignalInspector;
 import io.openshield.core.form.FormShield;
 import io.openshield.core.telemetry.CompromisedSessionHandler;
@@ -105,6 +107,35 @@ public class OpenShieldAutoConfiguration {
                 ai.getMaxActorDailyMicros(),
                 ai.getMaxGlobalDailyMicros(),
                 properties.getMaxTrackedActors(),
+                Clock.systemUTC()
+        );
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(ControlPlaneSyncClient.class)
+    public ControlPlaneSyncClient openShieldControlPlaneSyncClient(OpenShieldProperties properties) {
+        OpenShieldProperties.ControlPlane cp = properties.getControlPlane();
+        return new ControlPlaneSyncClient(
+                cp.getEndpointUrl(),
+                cp.getProjectId(),
+                cp.getApiKey(),
+                cp.getHmacSecret()
+        );
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(ControlPlaneManager.class)
+    public ControlPlaneManager openShieldControlPlaneManager(
+            ShieldEngine shieldEngine,
+            AiWalletShield aiWalletShield,
+            ControlPlaneSyncClient syncClient,
+            OpenShieldProperties properties
+    ) {
+        return new ControlPlaneManager(
+                shieldEngine,
+                aiWalletShield,
+                syncClient,
+                properties.getBrowser().isBlockOffensiveScanners(),
                 Clock.systemUTC()
         );
     }

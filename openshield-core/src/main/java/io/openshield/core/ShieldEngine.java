@@ -19,6 +19,8 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Core zero-latency decision engine for OpenShield:
@@ -50,6 +52,9 @@ public final class ShieldEngine {
     private final TokenBucketStore tokenBucketStore;
     private final DistinctResourceTracker distinctResourceTracker;
     private final ShieldMetricsRecorder metricsRecorder;
+    private volatile ShieldMode runtimeMode;
+    private volatile boolean underAttackLockdown;
+    private final Set<String> allowlistedIps = ConcurrentHashMap.newKeySet();
 
     public ShieldEngine(ShieldConfig config) {
         this(config, SecurityEventSink.NO_OP, CompromisedSessionHandler.NO_OP, Clock.systemUTC());
@@ -98,14 +103,86 @@ public final class ShieldEngine {
                 config.maxTrackedActors()
         );
         this.metricsRecorder = new ShieldMetricsRecorder(Instant.now(this.clock));
+        this.runtimeMode = this.config.mode();
+        this.underAttackLockdown = false;
     }
 
     public ShieldConfig config() {
         return config;
     }
 
+    public ShieldMode currentMode() {
+        return runtimeMode;
+    }
+
+    public void setRuntimeMode(ShieldMode newMode) {
+        if (newMode != null) {
+            this.runtimeMode = newMode;
+        }
+    }
+
+    public boolean isUnderAttackLockdown() {
+        return underAttackLockdown;
+    }
+
+    public void setUnderAttackLockdown(boolean underAttackLockdown) {
+        this.underAttackLockdown = underAttackLockdown;
+    }
+
+    public void allowlistIp(String clientIp) {
+        if (clientIp != null && !clientIp.isBlank()) {
+            String trimmed = clientIp.trim();
+            allowlistedIps.add(trimmed);
+            pardonIp(trimmed);
+        }
+    }
+
+    public void removeAllowlistedIp(String clientIp) {
+        if (clientIp != null && !clientIp.isBlank()) {
+            allowlistedIps.remove(clientIp.trim());
+        }
+    }
+
+    public Set<String> allowlistedIps() {
+        return Set.copyOf(allowlistedIps);
+    }
+
+    public boolean isAllowlistedIp(String clientIp) {
+        return clientIp != null && allowlistedIps.contains(clientIp.trim());
+    }
+
+    public void manualQuarantineIp(String clientIp, long banSeconds, String reasonLabel) {
+        if (clientIp == null || clientIp.isBlank()) {
+            return;
+        }
+        String trimmed = clientIp.trim();
+        allowlistedIps.remove(trimmed);
+        long effectiveBan = Math.max(60L, banSeconds);
+        String rule = (reasonLabel == null || reasonLabel.isBlank())
+                ? "control-plane-manual-ban"
+                : "manual-ban:" + reasonLabel.trim();
+        long nowMillis = clock.millis();
+        quarantineRegistry.quarantine(
+                ipActorKey(trimmed),
+                BlockReason.QUARANTINED,
+                effectiveBan,
+                Math.max(effectiveBan, config.autoQuarantineMaxBanSeconds()),
+                rule,
+                nowMillis
+        );
+        emitEvent(
+                SecurityEventType.ENUMERATION_QUARANTINED,
+                BlockReason.QUARANTINED,
+                ShieldRequestContext.anonymous("MANUAL_BAN", "/control-plane/block", trimmed),
+                1,
+                effectiveBan,
+                rule,
+                nowMillis
+        );
+    }
+
     public ShieldMetricsSnapshot snapshot() {
-        return metricsRecorder.snapshot(config.enabled(), config.mode(), Instant.now(clock));
+        return metricsRecorder.snapshot(config.enabled(), runtimeMode, Instant.now(clock));
     }
 
     public ShieldDecision evaluateRequest(ShieldRequestContext context) {
@@ -127,6 +204,8 @@ public final class ShieldEngine {
         metricsRecorder.recordEvaluation();
         long nowMillis = clock.millis();
         String ipKey = ipActorKey(context.clientIp());
+        boolean ipAllowlisted = isAllowlistedIp(context.clientIp());
+        ShieldMode activeMode = runtimeMode;
 
         // 0. Check if this specific Bearer/session token was revoked due to compromise!
         //    Even if the caller has ROLE_DOCTOR, a revoked stolen token is IMMEDIATELY rejected (HTTP 401),
@@ -136,7 +215,7 @@ public final class ShieldEngine {
                     revokedSessionStore.findIfRevoked(context.sessionFingerprint(), nowMillis);
             if (revoked != null) {
                 ShieldDecision decision = ShieldDecision.violation(
-                        config.mode(),
+                        activeMode,
                         BlockReason.SESSION_REVOKED,
                         401,
                         revoked.remainingSeconds(nowMillis),
@@ -149,14 +228,14 @@ public final class ShieldEngine {
         }
 
         // 1. Check active IP/user quarantine unless deferred to Post-Auth for Bearer token role inspection.
-        if (!deferIpQuarantineToPostAuth && context.actorTier() != ActorTier.TRUSTED) {
+        if (!ipAllowlisted && !deferIpQuarantineToPostAuth && context.actorTier() != ActorTier.TRUSTED) {
             QuarantineRegistry.QuarantineEntry activeBan = quarantineRegistry.findActive(ipKey, nowMillis);
             if (activeBan == null && context.authenticatedActorId() != null) {
                 activeBan = quarantineRegistry.findActive(userActorKey(context.authenticatedActorId()), nowMillis);
             }
             if (activeBan != null) {
                 ShieldDecision decision = ShieldDecision.violation(
-                        config.mode(),
+                        activeMode,
                         BlockReason.QUARANTINED,
                         403,
                         activeBan.remainingSeconds(nowMillis),
@@ -188,7 +267,7 @@ public final class ShieldEngine {
                     ? SecurityEventType.PATH_TRAVERSAL_DETECTED
                     : SecurityEventType.HONEYPOT_TRIGGERED;
             ShieldDecision decision = ShieldDecision.violation(
-                    config.mode(),
+                    activeMode,
                     trap.reason(),
                     config.honeypotHttpStatus(),
                     ban.lastBanDurationSeconds(),
@@ -204,18 +283,21 @@ public final class ShieldEngine {
             return ShieldDecision.allow();
         }
 
-        // 3. Pre-Auth Sliding-Window Burst Guard
-        if (config.preAuthBurstEnabled() && context.actorTier() != ActorTier.TRUSTED) {
+        // 3. Pre-Auth Sliding-Window Burst Guard (tightened 4x during Under-Attack Lockdown)
+        if (!ipAllowlisted && config.preAuthBurstEnabled() && context.actorTier() != ActorTier.TRUSTED) {
+            int effectiveBurstMax = underAttackLockdown
+                    ? Math.max(10, config.preAuthBurstMaxRequests() / 4)
+                    : config.preAuthBurstMaxRequests();
             SlidingWindowCounter.AcquireResult burst = preAuthBurstCounter.tryAcquire(
                     ipKey,
-                    config.preAuthBurstMaxRequests(),
+                    effectiveBurstMax,
                     1,
                     nowMillis
             );
             if (!burst.allowed()) {
-                String rule = "pre-auth-burst:" + config.preAuthBurstMaxRequests() + "/" + config.preAuthBurstWindowSeconds() + "s";
+                String rule = "pre-auth-burst:" + effectiveBurstMax + "/" + config.preAuthBurstWindowSeconds() + "s";
                 ShieldDecision decision = ShieldDecision.violation(
-                        config.mode(),
+                        activeMode,
                         BlockReason.PRE_AUTH_BURST,
                         429,
                         burst.retryAfterSeconds(),
@@ -275,7 +357,7 @@ public final class ShieldEngine {
                     revokedSessionStore.findIfRevoked(context.sessionFingerprint(), nowMillis);
             if (revoked != null) {
                 ShieldDecision decision = ShieldDecision.violation(
-                        config.mode(),
+                        runtimeMode,
                         BlockReason.SESSION_REVOKED,
                         401,
                         revoked.remainingSeconds(nowMillis),
@@ -289,14 +371,14 @@ public final class ShieldEngine {
 
         // 1. Non-trusted callers respect IP & user quarantines; verified TRUSTED doctors on shared
         //    hospital/clinic Wi-Fi bypass a guest's IP quarantine!
-        if (tier != ActorTier.TRUSTED) {
+        if (tier != ActorTier.TRUSTED && !isAllowlistedIp(context.clientIp())) {
             QuarantineRegistry.QuarantineEntry activeBan = quarantineRegistry.findActive(ipKey, nowMillis);
             if (activeBan == null && context.authenticatedActorId() != null) {
                 activeBan = quarantineRegistry.findActive(userActorKey(context.authenticatedActorId()), nowMillis);
             }
             if (activeBan != null) {
                 ShieldDecision decision = ShieldDecision.violation(
-                        config.mode(),
+                        runtimeMode,
                         BlockReason.QUARANTINED,
                         403,
                         activeBan.remainingSeconds(nowMillis),
@@ -369,7 +451,7 @@ public final class ShieldEngine {
             if (!res.allowed()) {
                 String rule = "dedicated-quota:" + matchedRoute.name() + "(cost=" + cost + ")";
                 ShieldDecision violation = ShieldDecision.violation(
-                        config.mode(),
+                        runtimeMode,
                         BlockReason.COST_QUOTA_EXCEEDED,
                         429,
                         res.retryAfterSeconds(),
@@ -435,7 +517,7 @@ public final class ShieldEngine {
             }
 
             ShieldDecision violation = ShieldDecision.violation(
-                    config.mode(),
+                    runtimeMode,
                     BlockReason.COST_QUOTA_EXCEEDED,
                     429,
                     tierRes.retryAfterSeconds(),
@@ -501,7 +583,7 @@ public final class ShieldEngine {
             }
             metricsRecorder.recordViolation(
                     BlockReason.ENUMERATION_THRESHOLD,
-                    config.mode() == ShieldMode.ENFORCE
+                    runtimeMode == ShieldMode.ENFORCE
             );
             emitEvent(
                     SecurityEventType.ENUMERATION_QUARANTINED,
@@ -555,7 +637,7 @@ public final class ShieldEngine {
             effectiveSeconds = ban.lastBanDurationSeconds();
         }
         ShieldDecision decision = ShieldDecision.violation(
-                config.mode(),
+                runtimeMode,
                 reason,
                 recommendedHttpStatus,
                 effectiveSeconds,
@@ -577,7 +659,7 @@ public final class ShieldEngine {
         if (context.sessionFingerprint() != null) {
             revokeCompromisedSession(context, triggerReason, distinctResourcesAccessed, rule, nowMillis);
             ShieldDecision decision = ShieldDecision.violation(
-                    config.mode(),
+                    runtimeMode,
                     BlockReason.SESSION_REVOKED,
                     401,
                     config.revokedSessionRetentionSeconds(),
@@ -610,7 +692,7 @@ public final class ShieldEngine {
                 nowMillis
         );
         ShieldDecision decision = ShieldDecision.violation(
-                config.mode(),
+                runtimeMode,
                 triggerReason,
                 403,
                 ban.lastBanDurationSeconds(),
@@ -659,7 +741,7 @@ public final class ShieldEngine {
                 SecurityEvent.sanitizePathForTelemetry(context.rawPath()),
                 distinctResourcesAccessed,
                 rule,
-                config.mode() == ShieldMode.ENFORCE
+                runtimeMode == ShieldMode.ENFORCE
         );
         try {
             compromisedSessionHandler.onSessionCompromised(alert);
@@ -725,7 +807,7 @@ public final class ShieldEngine {
                 Instant.ofEpochMilli(nowMillis),
                 type,
                 reason,
-                (reason != BlockReason.TRUSTED_ANOMALY_OBSERVED) && (config.mode() == ShieldMode.ENFORCE),
+                (reason != BlockReason.TRUSTED_ANOMALY_OBSERVED) && (runtimeMode == ShieldMode.ENFORCE),
                 ipHasher.anonymize(rawIdentity),
                 context.method(),
                 SecurityEvent.sanitizePathForTelemetry(context.rawPath()),

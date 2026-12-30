@@ -4,6 +4,7 @@ import {
   buildHardenedSecurityHeaders,
   createAiPromptShield,
   createAiWalletShield,
+  createControlPlaneManager,
   createCspReportGuard,
   createFormShield,
   createNegativeLookupGuard,
@@ -358,5 +359,27 @@ describe("@openshield/nextjs", () => {
     expect(wallet.tryReserve("u1", 1000, 1000).rejectReason).toBe("ACTOR_DAILY_BUDGET_EXCEEDED");
     expect(wallet.tryReserve("u2", 2000, 1000).allowed).toBe(true);
     expect(wallet.tryReserve("u3", 1000, 1000).rejectReason).toBe("GLOBAL_DAILY_KILL_SWITCH_TRIPPED");
+  });
+
+  it("verifies Module 5 live runtime hot-swap, Under-Attack Lockdown, and 5-Ring Diagnostic Self-Test", () => {
+    const shield = createNextShield({ mode: "observe", onEvent: () => {} });
+    const cp = createControlPlaneManager({ engine: shield.engine });
+
+    expect(cp.evaluatePosture().score).toBe(92);
+    expect(cp.evaluatePosture().grade).toBe("A");
+
+    shield.engine.setRuntimeMode("enforce");
+    expect(cp.evaluatePosture().score).toBe(100);
+    expect(cp.evaluatePosture().grade).toBe("A+");
+
+    shield.engine.manualQuarantineIp("203.0.113.199", 3600, "c2-probe");
+    expect(shield.engine.evaluateRequest("GET", "/search", "203.0.113.199").allowed).toBe(false);
+
+    shield.engine.allowlistIp("203.0.113.199");
+    expect(shield.engine.evaluateRequest("GET", "/search", "203.0.113.199").allowed).toBe(true);
+
+    const selfTest = cp.runDiagnosticSelfTest();
+    expect(selfTest.allPassed).toBe(true);
+    expect(selfTest.passedCount).toBe(5);
   });
 });
