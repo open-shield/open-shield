@@ -5,11 +5,13 @@ import {
   computeControlPlaneHmac,
   createAiPromptShield,
   createAiWalletShield,
+  createBolaGuard,
   createControlPlaneManager,
   createCspReportGuard,
   createFormShield,
   createNegativeLookupGuard,
   createNextShield,
+  createOpaqueIdSigner,
   fingerprintToken,
   isDisallowedCrossSiteMutation,
   isOffensiveScannerUserAgent,
@@ -422,5 +424,63 @@ describe("@openshield/nextjs", () => {
     expect(shield.engine.isUnderAttackLockdown()).toBe(true);
     expect(shield.engine.isAllowlistedIp("198.51.100.42")).toBe(true);
     expect(shield.engine.evaluateRequest("GET", "/search", "203.0.113.211").allowed).toBe(false);
+  });
+
+  it("verifies Ring 2B BOLA/IDOR OpaqueIdSigner and declarative ownership + escalation", async () => {
+    const signer = createOpaqueIdSigner({ secretSeed: "bola-secret-2026" });
+    const aliceHandle = await signer.sign("user-alice", "invoice", "inv-99");
+    expect(aliceHandle.startsWith("oid1.")).toBe(true);
+    expect(await signer.verifyAndDecode("user-alice", "invoice", aliceHandle)).toBe("inv-99");
+    expect(await signer.verifyAndDecode("user-bob", "invoice", aliceHandle)).toBeNull();
+    expect(await signer.verifyAndDecode("user-alice", "order", aliceHandle)).toBeNull();
+
+    const shield = createNextShield({ onEvent: () => {} });
+    const owners: Record<string, string> = { "inv-1": "user-alice", "inv-2": "user-bob", "inv-3": "user-carol" };
+    const bola = createBolaGuard({
+      engine: shield.engine,
+      isOwner: (actorId, _type, resId) => owners[resId] === actorId,
+      maxUnauthorizedProbes: 2,
+    });
+
+    const ok = await bola.verifyOwnership({
+      method: "GET",
+      rawPath: "/api/invoices/inv-1",
+      clientIp: "198.51.100.1",
+      actorId: "user-alice",
+      actorTier: "STANDARD",
+      sessionFingerprint: "sfp_a1",
+      resourceType: "invoice",
+      resourceId: "inv-1",
+    });
+    expect(ok.allowed).toBe(true);
+
+    const stealthDeny = await bola.verifyOwnership({
+      method: "GET",
+      rawPath: "/api/invoices/inv-2",
+      clientIp: "198.51.100.1",
+      actorId: "user-alice",
+      actorTier: "STANDARD",
+      sessionFingerprint: "sfp_a1",
+      resourceType: "invoice",
+      resourceId: "inv-2",
+      stealthNotFound: true,
+    });
+    expect(stealthDeny.allowed).toBe(false);
+    expect(stealthDeny.httpStatus).toBe(404);
+    expect(stealthDeny.reason).toBe("BOLA_IDOR_ATTEMPT");
+
+    const escalated = await bola.verifyOwnership({
+      method: "GET",
+      rawPath: "/api/invoices/inv-3",
+      clientIp: "198.51.100.1",
+      actorId: "user-alice",
+      actorTier: "STANDARD",
+      sessionFingerprint: "sfp_a1",
+      resourceType: "invoice",
+      resourceId: "inv-3",
+    });
+    expect(escalated.allowed).toBe(false);
+    expect(escalated.httpStatus).toBe(401);
+    expect(escalated.reason).toBe("SESSION_REVOKED");
   });
 });

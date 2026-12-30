@@ -3,6 +3,9 @@ package io.openshield.spring;
 import io.openshield.core.ShieldEngine;
 import io.openshield.core.ai.AiPromptShield;
 import io.openshield.core.ai.AiWalletShield;
+import io.openshield.core.bola.BolaGuard;
+import io.openshield.core.bola.OpaqueIdSigner;
+import io.openshield.core.bola.ResourceOwnershipResolver;
 import io.openshield.core.controlplane.ControlPlaneManager;
 import io.openshield.core.controlplane.ControlPlaneSyncClient;
 import io.openshield.core.form.BrowserSignalInspector;
@@ -27,6 +30,7 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import java.time.Clock;
 import java.util.EnumSet;
 import java.util.LinkedHashSet;
+import java.util.Optional;
 
 /**
  * Zero-code Spring Boot Auto-Configuration for OpenShield (Modules 1 &amp; 2 + Session Revocation).
@@ -112,6 +116,31 @@ public class OpenShieldAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean(OpaqueIdSigner.class)
+    public OpaqueIdSigner openShieldOpaqueIdSigner(OpenShieldProperties properties) {
+        return new OpaqueIdSigner(properties.getBola().getOpaqueIdSecretSeed());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(BolaGuard.class)
+    public BolaGuard openShieldBolaGuard(
+            ShieldEngine shieldEngine,
+            Optional<ResourceOwnershipResolver> ownershipResolver,
+            OpenShieldProperties properties
+    ) {
+        OpenShieldProperties.Bola bola = properties.getBola();
+        return new BolaGuard(
+                shieldEngine,
+                ownershipResolver.orElse(null),
+                bola.getWindowSeconds(),
+                bola.getMaxUnauthorizedOwnershipProbes(),
+                bola.getMaxDeniedResponseProbes(),
+                properties.getMaxTrackedActors(),
+                Clock.systemUTC()
+        );
+    }
+
+    @Bean
     @ConditionalOnMissingBean(ControlPlaneSyncClient.class)
     public ControlPlaneSyncClient openShieldControlPlaneSyncClient(OpenShieldProperties properties) {
         OpenShieldProperties.ControlPlane cp = properties.getControlPlane();
@@ -187,20 +216,31 @@ public class OpenShieldAutoConfiguration {
         private final ShieldEngine shieldEngine;
         private final TrustedClientIpResolver ipResolver;
         private final VerifiedActorResolver actorResolver;
+        private final BolaGuard bolaGuard;
+        private final boolean bolaEnabled;
 
         OpenShieldWebMvcConfiguration(
                 ShieldEngine shieldEngine,
                 TrustedClientIpResolver ipResolver,
-                VerifiedActorResolver actorResolver
+                VerifiedActorResolver actorResolver,
+                BolaGuard bolaGuard,
+                OpenShieldProperties properties
         ) {
             this.shieldEngine = shieldEngine;
             this.ipResolver = ipResolver;
             this.actorResolver = actorResolver;
+            this.bolaGuard = bolaGuard;
+            this.bolaEnabled = properties.getBola().isEnabled();
         }
 
         @Override
         public void addInterceptors(InterceptorRegistry registry) {
-            registry.addInterceptor(new OpenShieldQuotaInterceptor(shieldEngine, ipResolver, actorResolver))
+            registry.addInterceptor(new OpenShieldQuotaInterceptor(
+                            shieldEngine,
+                            ipResolver,
+                            actorResolver,
+                            bolaEnabled ? bolaGuard : null
+                    ))
                     .addPathPatterns("/**")
                     .order(Ordered.HIGHEST_PRECEDENCE + 20);
         }

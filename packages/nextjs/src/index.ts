@@ -8,6 +8,7 @@ export * from "./cspReportGuard.js";
 export * from "./negativeLookupGuard.js";
 export * from "./formShield.js";
 export * from "./aiShield.js";
+export * from "./bolaShield.js";
 export * from "./controlPlane.js";
 export { ShieldEngine, resolveTrustedClientIp, fingerprintToken } from "./engine.js";
 

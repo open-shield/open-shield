@@ -775,7 +775,40 @@ public final class ShieldEngine {
         }
     }
 
-    private String extractProtectedResourceKey(String rawPath) {
+    /**
+     * Revokes a specific session fingerprint (e.g. after repeated BOLA/IDOR probes)
+     * and dispatches a CompromisedSessionEvent alert.
+     */
+    public ShieldDecision revokeSessionOnViolation(
+            ShieldRequestContext context,
+            BlockReason triggerReason,
+            int distinctCount,
+            String matchedRule
+    ) {
+        long nowMillis = clock.millis();
+        revokeCompromisedSession(context, triggerReason, distinctCount, matchedRule, nowMillis);
+        ShieldDecision decision = ShieldDecision.violation(
+                runtimeMode,
+                BlockReason.SESSION_REVOKED,
+                401,
+                1L,
+                distinctCount,
+                matchedRule
+        );
+        metricsRecorder.recordViolation(BlockReason.SESSION_REVOKED, !decision.allowed());
+        emitEvent(
+                SecurityEventType.SESSION_COMPROMISED_REVOKED,
+                BlockReason.SESSION_REVOKED,
+                context,
+                distinctCount,
+                0L,
+                matchedRule,
+                nowMillis
+        );
+        return decision;
+    }
+
+    public String extractProtectedResourceKey(String rawPath) {
         if (config.resourceExtractionRules().isEmpty() || rawPath == null) {
             return null;
         }

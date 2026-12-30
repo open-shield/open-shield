@@ -487,6 +487,7 @@ export class ShieldEngine {
     OFFENSIVE_SCANNER_UA: 0,
     AI_PROMPT_INJECTION: 0,
     AI_WALLET_BUDGET_EXCEEDED: 0,
+    BOLA_IDOR_ATTEMPT: 0,
   };
   private readonly recentEvents: SecurityEvent[] = [];
 

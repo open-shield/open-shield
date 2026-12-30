@@ -7,7 +7,7 @@ import {
 } from "./formShield.js";
 import type { BlockReason, SecurityEvent, ShieldMode } from "./types.js";
 
-export const OPENSHIELD_SDK_VERSION = "0.5.0";
+export const OPENSHIELD_SDK_VERSION = "0.6.0";
 
 export const HEADER_OPENSHIELD_PROJECT = "X-OpenShield-Project";
 export const HEADER_OPENSHIELD_KEY = "X-OpenShield-Key";

@@ -22,7 +22,8 @@ export type BlockReason =
   | "CROSS_SITE_MUTATION_BLOCKED"
   | "OFFENSIVE_SCANNER_UA"
   | "AI_PROMPT_INJECTION"
-  | "AI_WALLET_BUDGET_EXCEEDED";
+  | "AI_WALLET_BUDGET_EXCEEDED"
+  | "BOLA_IDOR_ATTEMPT";
 
 export type SecurityEventType =
   | "HONEYPOT_TRIGGERED"
@@ -37,7 +38,8 @@ export type SecurityEventType =
   | "CROSS_SITE_CSRF_BLOCKED"
   | "OFFENSIVE_SCANNER_DETECTED"
   | "AI_PROMPT_INJECTION_BLOCKED"
-  | "AI_WALLET_CIRCUIT_TRIPPED";
+  | "AI_WALLET_CIRCUIT_TRIPPED"
+  | "BOLA_IDOR_BLOCKED";
 
 export type IpResolutionStrategy =
   | "rightmost_forwarded_for"

@@ -43,7 +43,7 @@ import java.util.UUID;
  */
 public final class ControlPlaneManager {
 
-    public static final String SDK_VERSION = "0.5.0";
+    public static final String SDK_VERSION = "0.6.0";
 
     private final ShieldEngine engine;
     private final AiWalletShield walletShield;

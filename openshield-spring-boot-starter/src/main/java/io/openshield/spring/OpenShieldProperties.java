@@ -36,6 +36,7 @@ public class OpenShieldProperties {
     private final Browser browser = new Browser();
     private final Form form = new Form();
     private final Ai ai = new Ai();
+    private final Bola bola = new Bola();
     private final ControlPlane controlPlane = new ControlPlane();
 
     public ShieldConfig toShieldConfig() {
@@ -218,6 +219,10 @@ public class OpenShieldProperties {
 
     public Ai getAi() {
         return ai;
+    }
+
+    public Bola getBola() {
+        return bola;
     }
 
     public ControlPlane getControlPlane() {
@@ -660,6 +665,54 @@ public class OpenShieldProperties {
 
         public void setMaxGlobalDailyMicros(long maxGlobalDailyMicros) {
             this.maxGlobalDailyMicros = maxGlobalDailyMicros;
+        }
+    }
+
+    public static class Bola {
+        private boolean enabled = true;
+        private int windowSeconds = 60;
+        private int maxUnauthorizedOwnershipProbes = 3;
+        private int maxDeniedResponseProbes = 5;
+        private String opaqueIdSecretSeed = "";
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public int getWindowSeconds() {
+            return windowSeconds;
+        }
+
+        public void setWindowSeconds(int windowSeconds) {
+            this.windowSeconds = windowSeconds;
+        }
+
+        public int getMaxUnauthorizedOwnershipProbes() {
+            return maxUnauthorizedOwnershipProbes;
+        }
+
+        public void setMaxUnauthorizedOwnershipProbes(int maxUnauthorizedOwnershipProbes) {
+            this.maxUnauthorizedOwnershipProbes = maxUnauthorizedOwnershipProbes;
+        }
+
+        public int getMaxDeniedResponseProbes() {
+            return maxDeniedResponseProbes;
+        }
+
+        public void setMaxDeniedResponseProbes(int maxDeniedResponseProbes) {
+            this.maxDeniedResponseProbes = maxDeniedResponseProbes;
+        }
+
+        public String getOpaqueIdSecretSeed() {
+            return opaqueIdSecretSeed;
+        }
+
+        public void setOpaqueIdSecretSeed(String opaqueIdSecretSeed) {
+            this.opaqueIdSecretSeed = opaqueIdSecretSeed;
         }
     }
 
