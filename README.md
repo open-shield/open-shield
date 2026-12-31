@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="./docs/assets/openshield-lockup.svg" alt="OpenShield Logo" width="260" />
+</p>
+
 # OpenShield (`io.openshield` · `@open-shield/nextjs`)
 
 [![OpenShield CI](https://github.com/open-shield/open-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/open-shield/open-shield/actions/workflows/ci.yml)

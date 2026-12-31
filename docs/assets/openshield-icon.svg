@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="os-icon-grad" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="50%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+  </defs>
+  <path
+    d="M32 5L56 14.2V30.5C56 45.6 45.8 54.6 32 59C18.2 54.6 8 45.6 8 30.5V14.2L32 5Z"
+    stroke="url(#os-icon-grad)"
+    stroke-width="4"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M32 13.5L48 19.7V30.3C48 41.1 41.1 47.6 32 51C22.9 47.6 16 41.1 16 30.3V19.7L32 13.5Z"
+    stroke="url(#os-icon-grad)"
+    stroke-width="3.5"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M32 21.5L41 25V31.2C41 37.2 37.2 41 32 43C26.8 41 23 37.2 23 31.2V25L32 21.5Z"
+    stroke="url(#os-icon-grad)"
+    stroke-width="3.5"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M16 30.3H23M41 30.3H48M32 13.5V21.5M32 43V51"
+    stroke="url(#os-icon-grad)"
+    stroke-width="3.5"
+    stroke-linecap="round"
+  />
+</svg>
