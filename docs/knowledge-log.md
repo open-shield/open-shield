@@ -1,0 +1,31 @@
+# OpenShield Progressive Knowledge & Engineering Log
+
+Append-only chronological ledger of architectural decisions, cross-runtime parity invariants, and non-trivial bug root causes.
+Whenever a permanent rule emerges here, promote a 1–2 line guardrail to the owning skill under `.agents/skills/`.
+
+---
+
+## 2026-12-30 — Progressive Knowledge Architecture & Automated Drift Gate (`v0.8.1`)
+- **Context**: Rapid SDK releases (`v0.5.0` -> `v0.8.1`) caused README/PUBLISHING version snippets (`0.6.0`/`0.7.1`) and scope references (`@openshield/nextjs` vs `@open-shield/nextjs`) to lag behind code.
+- **Decision**: Introduced a 3-tier progressive knowledge hierarchy (`AGENTS.md` -> `.agents/skills/*/SKILL.md` + `references/` -> `docs/*` & public READMEs) backed by `.agents/scripts/verify-knowledge-sync.mjs` and an automatic Antigravity `Stop` lifecycle hook (`.agents/hooks.json`).
+- **Invariant**: All 6 SDK version touchpoints (`pom.xml`, child POMs, `ControlPlaneManager.java`, `packages/nextjs/package.json`, `controlPlane.ts`) and quickstart version snippets must match on every commit.
+
+## v0.8.1 — ASPM Exact Segment Matching & Sync Route Exclusion
+- **Context**: Substring entity matching in `AttackSurfaceAdvisor` could false-positive on unrelated words containing entity substrings or internal `/api/sync/` endpoints.
+- **Invariant**: Always split route patterns into exact static segments (ignoring `{param}` / `[param]` placeholders) before checking `SENSITIVE_ENTITY_SEGMENTS`, and skip `/error`, `/actuator`, `/webhooks/`, and `/api/sync/`.
+
+## v0.8.0 — Module 5B Runtime Attack Surface & Security Gap Advisor (ASPM)
+- **Decision**: Added `AttackSurfaceAdvisor` (Java) + `SpringAttackSurfaceScanner` (Spring Boot) and `analyzeAttackSurface` (Next.js) to cross-reference live endpoints against active `ShieldConfig`, reporting `gapFindings` in `ControlPlaneManager` heartbeats to `openshield-cloud`.
+
+## v0.7.1 / v0.7.2 — Canonical GitHub Org & npm Scope (`@open-shield/nextjs`)
+- **Invariant**: Canonical GitHub repository is `open-shield/open-shield` and canonical public npm package is `@open-shield/nextjs` (published with OIDC SLSA provenance). Never reintroduce unscoped-hyphen `@openshield/nextjs` in docs.
+
+## v0.7.0 — Ring 4 Bidirectional AI Pipeline (Streaming PII Redaction, RAG & Canary)
+- **Decision**: Added `AiBidirectionalPipeline`, `AiOutputRedactor`, `AiRagSanitizer`, and `AiCanaryGuard` in both Java and Next.js.
+- **Invariant**: Streaming SSE output redaction must maintain a sliding lookbehind overlap buffer across chunk boundaries so split emails/IBANs/tax-codes/canary tokens never leak across two chunks.
+
+## v0.6.0 — Ring 2B BOLA / IDOR Runtime Armor
+- **Decision**: Added declarative ownership verification (`@ShieldOwnedResource` + `ResourceOwnershipResolver` / `createBolaGuard`), `OpaqueIdSigner` (`oid1.<b64>.<hmac>` actor-bound handles), and a zero-code `403/404` distinct-resource probe detector escalating to `401 SESSION_REVOKED`.
+
+## v0.5.0 — Ring 5 Bidirectional HMAC-SHA256 Cloud Fleet Policy Sync
+- **Decision**: Added `ControlPlaneSyncClient` (`X-OpenShield-Signature: sha256=<hex>` over `<epochSec>.<rawJson>`) and monotonic `RemoteFleetPolicy` hot-swaps (`mode`, `underAttackLockdown`, `allowlistedIps`, `quarantinedIps`, `pardonedActorHashes`).

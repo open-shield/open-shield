@@ -29,10 +29,10 @@ OpenShield runs **inside your application boundary** in microseconds (`O(1)` loc
 | Ring | Protection Layer | Threats Neutralized | Regulatory & OWASP Mapping |
 | :--- | :--- | :--- | :--- |
 | **Ring 1** | **Perimeter Deception, Double-Decoded Traversal & Sliding-Window Burst** | `.env` / `.git` / `wp-login.php` / `actuator` probes, `%252e%252e` traversal, `2x` window-boundary bursts, `401/403/404` enumeration storms (`4x` progressive quarantine), OOM map floods (`BoundedTtlStore`) | OWASP API4:2023, API8:2023 · GDPR Art. 32(1)(b) |
-| **Ring 2** | **Cost-Weighted Token Buckets, Shared-Wi-Fi NAT Immunity & Stolen-Session DLP** | Expensive endpoint abuse, shared-IP NAT lockouts (`ActorTier.TRUSTED` immunity), mass record scraping (`DistinctResourceTracker` + `401 SESSION_REVOKED` surgical JWT fingerprint kill) | OWASP API1:2023 (BOLA), API6:2023 · GDPR Art. 32(1)(d) & Art. 33 |
+| **Ring 2** | **Cost-Weighted Token Buckets, NAT Immunity, Session DLP & BOLA/IDOR Armor** | Expensive endpoint abuse, shared-IP NAT lockouts (`ActorTier.TRUSTED` immunity), mass record scraping (`DistinctResourceTracker` + `401 SESSION_REVOKED`), cross-owner ID probing (`@ShieldOwnedResource`, `BolaGuard`, `OpaqueIdSigner`) | OWASP API1:2023 (BOLA), API6:2023 · GDPR Art. 32(1)(d) & Art. 33 |
 | **Ring 3** | **Zero-CAPTCHA Form & Browser/Scanner Armor** | Headless form spam (`FormShield` decoy + HMAC-SHA256 render-timing tokens `ost1.<ts>.<mac>`), offensive scanners (`sqlmap`, `nikto`, `nuclei`, `zgrab`), cross-site `Sec-Fetch-Site` mutations | OWASP OAT-014, CSRF · GDPR Art. 25 (Zero Third-Party Tracking CAPTCHA) |
-| **Ring 4** | **AI Prompt-Injection, Unicode Smuggling & Denial-of-Wallet Shield** | Invisible Unicode Tag block (`U+E0000..U+E007F`) smuggling, EN/IT jailbreaks, special-token breakouts, untrusted data injection (**Spotlighting**), runaway LLM API bills (`AiWalletShield` micro-currency circuit breaker) | OWASP LLM01:2025, LLM10:2025 · GDPR Art. 32 |
-| **Ring 5** | **Runtime Control Plane, Live Lockdown & GDPR Art. 32 Audit Attestation** | Zero-downtime `OBSERVE` <-> `ENFORCE` hot-swap, 1-click **Under-Attack Lockdown**, dynamic IP Allowlist/Quarantine, 5-Ring non-destructive Self-Test, daily-salted `SHA-256` actor pseudonymization, `SHA-256`-sealed GDPR/NIS2 Audit Report | OWASP API9:2023 · GDPR Art. 25 & Art. 32(1)(d) · NIS2 |
+| **Ring 4** | **Bidirectional AI Pipeline, Unicode Smuggling & Denial-of-Wallet Shield** | Invisible Unicode Tag (`U+E0000..U+E007F`) smuggling, EN/IT jailbreaks, RAG poisoning (`AiRagSanitizer`), Spotlighting, streaming SSE PII redaction (`AiOutputRedactor`), canary leak kill-switch (`AiCanaryGuard`), runaway LLM spend (`AiWalletShield`) | OWASP LLM01:2025, LLM02:2025, LLM10:2025 · GDPR Art. 32 |
+| **Ring 5** | **Runtime Control Plane, ASPM Gap Advisor & GDPR Art. 32 Audit Attestation** | Zero-downtime `OBSERVE` <-> `ENFORCE` hot-swap, 1-click **Under-Attack Lockdown**, HMAC-SHA256 Cloud Fleet Sync, live **Attack Surface & Security Gap Advisor** (`AttackSurfaceAdvisor`), daily-salted `SHA-256` pseudonymization, `SHA-256`-sealed GDPR/NIS2 Audit Report | OWASP API9:2023 · GDPR Art. 25 & Art. 32(1)(d) · NIS2 |
 
 ---
 
@@ -53,7 +53,7 @@ OpenShield runs **inside your application boundary** in microseconds (`O(1)` loc
 <dependency>
     <groupId>io.openshield</groupId>
     <artifactId>openshield-spring-boot-starter</artifactId>
-    <version>0.7.1</version>
+    <version>0.8.1</version>
 </dependency>
 ```
 
@@ -93,7 +93,7 @@ openshield:
 npm install @open-shield/nextjs
 
 # Or directly from GitHub Releases (zero auth required)
-npm install https://github.com/open-shield/open-shield/releases/download/v0.7.1/openshield-nextjs-0.7.1.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v0.8.1/openshield-nextjs-0.8.1.tgz
 ```
 
 ```ts

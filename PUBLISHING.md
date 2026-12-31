@@ -1,6 +1,6 @@
 # OpenShield SDK Distribution & Commercial Release Guide
 
-This document explains how **OpenShield** (`io.openshield` & `@openshield/nextjs`) is packaged, released, and distributed to B2B customers under the **Open-Core** model.
+This document explains how **OpenShield** (`io.openshield` & `@open-shield/nextjs`) is packaged, released, and distributed to B2B customers under the **Open-Core** model.
 
 ---
 
@@ -8,14 +8,14 @@ This document explains how **OpenShield** (`io.openshield` & `@openshield/nextjs
 
 | Tier | Artifacts / Components | License | Commercial Role |
 | :--- | :--- | :--- | :--- |
-| **Data Plane SDKs** (In-App Runtime) | `io.openshield:openshield-core`, `io.openshield:openshield-spring-boot-starter`, `@openshield/nextjs` | **Apache-2.0** ([`LICENSE`](./LICENSE)) | Frictionless developer adoption, auditable zero-PII code, zero added network latency, zero vendor lock-in anxiety for enterprise CISOs. |
+| **Data Plane SDKs** (In-App Runtime) | `io.openshield:openshield-core`, `io.openshield:openshield-spring-boot-starter`, `@open-shield/nextjs` | **Apache-2.0** ([`LICENSE`](./LICENSE)) | Frictionless developer adoption, auditable zero-PII code, zero added network latency, zero vendor lock-in anxiety for enterprise CISOs. |
 | **Control Plane & Enterprise Suite** | Hosted Multi-Tenant Security Console, Fleet Policy Sync (`ControlPlaneSyncClient` cloud receiver), Slack/Webhook SIEM connectors, Managed GDPR Art. 32 / NIS2 Attestation Vault | **Commercial SaaS / Enterprise License** | Paid recurring B2B subscription (Pro / Business / Enterprise tiers). |
 
 ---
 
 ## 2. Distribution Channels Configured Out of the Box
 
-Every tagged release (`vX.Y.Z`, e.g. `v0.6.0`) triggers [`.github/workflows/release-sdk.yml`](./.github/workflows/release-sdk.yml), which publishes across **three channels simultaneously**:
+Every tagged release (`vX.Y.Z`, e.g. `v0.8.1`) triggers [`.github/workflows/release-sdk.yml`](./.github/workflows/release-sdk.yml), which publishes across **three channels simultaneously**:
 
 ### Channel A — GitHub Releases (Universal Zero-Token Install + `SHA256SUMS.txt`)
 - Automatically attaches:
@@ -25,22 +25,22 @@ Every tagged release (`vX.Y.Z`, e.g. `v0.6.0`) triggers [`.github/workflows/rele
   - `SHA256SUMS.txt` (cryptographic integrity checksums)
 - **Next.js customers can install immediately with zero credentials**:
   ```bash
-  npm install https://github.com/oraziospada17/open-shield/releases/download/v0.6.0/openshield-nextjs-0.6.0.tgz
+  npm install https://github.com/open-shield/open-shield/releases/download/v0.8.1/openshield-nextjs-0.8.1.tgz
   ```
 - **Hermetic / Air-Gapped Spring Boot customers** can vendor the Maven repository layout in one command:
   ```bash
   mvn -B -ntp -Prelease deploy -DaltDeploymentRepository=vendored::file:./vendor/maven-repo
   ```
 
-### Channel B — GitHub Packages Maven Registry (`https://maven.pkg.github.com/oraziospada17/open-shield`)
+### Channel B — GitHub Packages Maven Registry (`https://maven.pkg.github.com/open-shield/open-shield`)
 - Published automatically on every `v*.*.*` tag using `GITHUB_TOKEN` (requires zero external secrets).
 - Includes `-sources.jar` and `-javadoc.jar` so enterprise developers get full Javadoc hover and step-into debugging in IntelliJ IDEA / Eclipse / VS Code.
 
-### Channel C — Public npm Registry (`@openshield/nextjs` on `npmjs.com`)
+### Channel C — Public npm Registry (`@open-shield/nextjs` on `npmjs.com`)
 - Configured with **SLSA build provenance** (`npm publish --provenance --access public` via GitHub Actions OIDC `id-token: write`).
 - **One-time activation step**:
-  1. Sign in to [npmjs.com](https://www.npmjs.com/) and create the public `@openshield` organization (free for public packages).
-  2. Generate a **Granular Access Token** (`Read and write` on `@openshield/*`, `Bypass 2FA for automation` enabled).
+  1. Sign in to [npmjs.com](https://www.npmjs.com/) and create the public `@open-shield` organization (free for public packages).
+  2. Generate a **Granular Access Token** (`Read and write` on `@open-shield/*`, `Bypass 2FA for automation` enabled).
   3. Add it to GitHub at **Settings -> Secrets and variables -> Actions -> New repository secret** named `NPM_TOKEN`.
   4. Re-run the `Release OpenShield SDKs` workflow (or push the next `v0.4.x` tag).
 
@@ -69,4 +69,4 @@ When ready to publish `io.openshield` to Maven Central (`repo1.maven.org`) so Ja
    git tag vX.Y.Z
    git push origin main --tags
    ```
-4. GitHub Actions automatically verifies all tests, publishes Maven artifacts to GitHub Packages, publishes `@openshield/nextjs` to npm (if `NPM_TOKEN` is set), and creates the signed GitHub Release with `SHA256SUMS.txt`.
+4. GitHub Actions automatically verifies all tests, publishes Maven artifacts to GitHub Packages, publishes `@open-shield/nextjs` to npm (if `NPM_TOKEN` is set), and creates the signed GitHub Release with `SHA256SUMS.txt`.

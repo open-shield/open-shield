@@ -1,0 +1,12 @@
+{
+  "openshield-knowledge-steward-gate": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node scripts/knowledge-stop-hook.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}
