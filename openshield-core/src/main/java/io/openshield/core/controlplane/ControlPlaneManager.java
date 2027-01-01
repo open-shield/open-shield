@@ -43,7 +43,8 @@ import java.util.UUID;
  */
 public final class ControlPlaneManager {
 
-    public static final String SDK_VERSION = "1.0.0";
+    public static final String SDK_VERSION = "1.0.1";
+    private static final String RUNTIME_DESCRIPTOR = detectJavaRuntimeDescriptor();
 
     private final ShieldEngine engine;
     private final AiWalletShield walletShield;
@@ -230,7 +231,7 @@ public final class ControlPlaneManager {
         StringBuilder sb = new StringBuilder(2048);
         sb.append('{');
         sb.append("\"sdkVersion\":\"").append(jsonEscape(SDK_VERSION)).append("\",");
-        sb.append("\"runtime\":\"java-spring-boot\",");
+        sb.append("\"runtime\":\"").append(jsonEscape(RUNTIME_DESCRIPTOR)).append("\",");
         sb.append("\"projectId\":\"").append(jsonEscape(syncClient.projectId())).append("\",");
         sb.append("\"instanceId\":\"").append(jsonEscape(instanceId)).append("\",");
         sb.append("\"sentAt\":\"").append(now).append("\",");
@@ -709,6 +710,35 @@ public final class ControlPlaneManager {
                     .append(p.durationMicros()).append(" us` |\n");
         }
         return md.toString();
+    }
+
+    /**
+     * Zero-dependency runtime stack detection (Spring Boot, embedded Tomcat, JVM)
+     * so Cloud Threat Intelligence can automatically suppress already-patched CVEs.
+     */
+    static String detectJavaRuntimeDescriptor() {
+        List<String> details = new ArrayList<>(3);
+        try {
+            Class<?> sbv = Class.forName("org.springframework.boot.SpringBootVersion");
+            Object ver = sbv.getMethod("getVersion").invoke(null);
+            if (ver instanceof String s && !s.isBlank()) {
+                details.add("Spring Boot " + s.trim());
+            }
+        } catch (Throwable ignored) {
+            // Pure openshield-core without Spring Boot
+        }
+        try {
+            Class<?> tomcatInfo = Class.forName("org.apache.catalina.util.ServerInfo");
+            Object info = tomcatInfo.getMethod("getServerInfo").invoke(null);
+            if (info instanceof String s && !s.isBlank()) {
+                details.add(s.trim());
+            }
+        } catch (Throwable ignored) {
+            // Non-Tomcat servlet container
+        }
+        details.add("Java " + Runtime.version().feature());
+        String full = "java-spring-boot (" + String.join("; ", details) + ")";
+        return full.length() > 128 ? full.substring(0, 128) : full;
     }
 
     private static String computeGrade(int score) {

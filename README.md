@@ -50,7 +50,7 @@ OpenShield runs **inside your application boundary** in microseconds (`O(1)` loc
 <dependency>
     <groupId>cloud.openshield</groupId>
     <artifactId>openshield-spring-boot-starter</artifactId>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
 </dependency>
 ```
 
@@ -90,7 +90,7 @@ openshield:
 npm install @open-shield/nextjs
 
 # Or directly from GitHub Releases (zero auth required)
-npm install https://github.com/open-shield/open-shield/releases/download/v1.0.0/openshield-nextjs-1.0.0.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v1.0.1/openshield-nextjs-1.0.1.tgz
 ```
 
 ```ts

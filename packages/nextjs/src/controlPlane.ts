@@ -7,7 +7,25 @@ import {
 } from "./formShield.js";
 import type { BlockReason, SecurityEvent, ShieldMode } from "./types.js";
 
-export const OPENSHIELD_SDK_VERSION = "1.0.0";
+export const OPENSHIELD_SDK_VERSION = "1.0.1";
+
+function detectNextRuntimeDescriptor(): string {
+  const details: string[] = [];
+  const proc = (globalThis as { process?: { versions?: { node?: string }; env?: Record<string, string | undefined> } }).process;
+  if (proc?.versions?.node) {
+    details.push(`Node ${proc.versions.node}`);
+  }
+  const nextRuntime = proc?.env?.NEXT_RUNTIME?.trim();
+  if (nextRuntime) {
+    details.push(nextRuntime);
+  }
+  const full = details.length > 0
+    ? `nextjs-typescript (${details.join("; ")})`
+    : "nextjs-typescript";
+  return full.slice(0, 128);
+}
+
+const RUNTIME_DESCRIPTOR = detectNextRuntimeDescriptor();
 
 export type SecurityGapSeverity = "HIGH" | "MEDIUM" | "LOW";
 
@@ -264,7 +282,7 @@ export interface RemoteFleetPolicy {
 
 export interface CloudHeartbeatPayload {
   readonly sdkVersion: string;
-  readonly runtime: "nextjs-typescript" | "java-spring-boot";
+  readonly runtime: string;
   readonly projectId: string;
   readonly instanceId: string;
   readonly sentAt: string;
@@ -517,7 +535,7 @@ export function createControlPlaneManager(options: {
     const snap = engine.snapshot();
     return {
       sdkVersion: OPENSHIELD_SDK_VERSION,
-      runtime: "nextjs-typescript",
+      runtime: RUNTIME_DESCRIPTOR,
       projectId,
       instanceId,
       sentAt: now.toISOString(),

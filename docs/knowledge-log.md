@@ -5,6 +5,10 @@ Whenever a permanent rule emerges here, promote a 1–2 line guardrail to the ow
 
 ---
 
+## 2027-01-01 — Runtime Version Fingerprinting in Heartbeats (`v1.0.1`)
+- **Context**: Cloud AI Threat Intelligence (CISA KEV) needed exact framework/container versions to avoid raising false-positive `PARTIAL` warnings on CVEs already patched in newer runtimes (e.g. Spring Boot 4.1.1 / Tomcat 11.x).
+- **Decision**: Enriched heartbeat `runtime` field with zero-dependency runtime details (`java-spring-boot (Spring Boot X; Apache Tomcat/Y; Java Z)` via reflection in `ControlPlaneManager.java` and `nextjs-typescript (Node X; runtime)` in `packages/nextjs/src/controlPlane.ts`). Changed Maven Central `waitUntil` to `validated` for faster CI releases.
+
 ## 2027-01-01 — OpenShield v1.0.0 GA & Maven Central Namespace (`cloud.openshield`)
 - **Context**: `openshield.io` is unavailable for DNS TXT verification on Sonatype Central Portal, while `openshield.cloud` is available and matches the **OpenShield Cloud** brand.
 - **Decision**: Migrated Maven coordinates (`<groupId>`) from `io.openshield` to `cloud.openshield` while preserving Java package names (`io.openshield.*`) for 100% source/import compatibility. Added a dedicated `central` Maven profile (`maven-gpg-plugin:3.2.7` + `central-publishing-maven-plugin:0.12.0`, `autoPublish=true`) and conditional Maven Central publish step in `.github/workflows/release-sdk.yml`.
