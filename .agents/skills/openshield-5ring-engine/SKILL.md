@@ -48,6 +48,7 @@ For the full Java <-> TypeScript file mapping, `BlockReason` catalog, and ring-b
 - **SSE Chunk Boundary Splits**: When modifying `AiOutputRedactor` or `aiPipeline.ts` streaming redaction, always keep the trailing lookbehind buffer so PII/canary tokens split across two SSE chunks cannot slip through.
 - **Observe vs Enforce**: In `OBSERVE` mode, threats (including remote Sentinel `quarantinedActorHashes` and `temporaryRouteRules` -> `SENTINEL_ROUTE_THROTTLE`) MUST record metrics and emit `SecurityEvent` (`enforced = false`) without blocking the request or revoking sessions.
 - **Sentinel Protected Routes & `TRUSTED` NAT Immunity**: Dynamic `temporaryRouteRules` MUST never throttle `/`, `/health`, `/actuator*`, `/_next*`, `*/webhooks/*`, or `/api/v1/sync`, and `ActorTier.TRUSTED` MUST always bypass both `quarantinedActorHashes` and `temporaryRouteRules`.
+- **BOLA `ResourceOwnershipResolver` & Identity-Bridge Pitfall**: `OpenShieldQuotaInterceptor` passes `principal.getName()` (e.g. OIDC/Supabase JWT `sub`) as `actorId`, and may run before app-specific tenant/workspace interceptors. In apps where pre-registered/bridged users have a domain owner PK different from their Auth `sub`, `ResourceOwnershipResolver` MUST resolve the canonical workspace/owner ID (request attribute → JWT claim → DB email/sub bridge) before checking ownership; otherwise false `404`/`403` responses will cascade into Ring 2B's `401 SESSION_REVOKED` probe detector.
 
 ---
 
