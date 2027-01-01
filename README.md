@@ -2,7 +2,7 @@
   <img src="./docs/assets/openshield-lockup.svg" alt="OpenShield Logo" width="260" />
 </p>
 
-# OpenShield (`io.openshield` · `@open-shield/nextjs`)
+# OpenShield (`cloud.openshield` · `@open-shield/nextjs`)
 
 [![OpenShield CI](https://github.com/open-shield/open-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/open-shield/open-shield/actions/workflows/ci.yml)
 [![Release SDKs](https://github.com/open-shield/open-shield/actions/workflows/release-sdk.yml/badge.svg)](https://github.com/open-shield/open-shield/actions/workflows/release-sdk.yml)
@@ -12,7 +12,7 @@
 
 **OpenShield** is a plug-and-play, zero-latency **Runtime Application Security & Compliance Engine** for modern SaaS portals, healthcare/fintech workspaces, and AI-enabled APIs.
 
-It ships with full **Java 21+ / Spring Boot** (`io.openshield:openshield-core`, `io.openshield:openshield-spring-boot-starter`) and **TypeScript / Next.js** (`@open-shield/nextjs`) parity, **zero external database/Redis dependencies** on the hot path, and live **`OBSERVE` <-> `ENFORCE` runtime hot-swap**.
+It ships with full **Java 21+ / Spring Boot** (`cloud.openshield:openshield-core`, `cloud.openshield:openshield-spring-boot-starter`) and **TypeScript / Next.js** (`@open-shield/nextjs`) parity, **zero external database/Redis dependencies** on the hot path, and live **`OBSERVE` <-> `ENFORCE` runtime hot-swap**.
 
 ---
 
@@ -44,24 +44,17 @@ OpenShield runs **inside your application boundary** in microseconds (`O(1)` loc
 
 ### A. Spring Boot (`openshield-spring-boot-starter`)
 
-#### 1. Add Repository & Dependency (`pom.xml`)
+#### 1. Add Dependency (`pom.xml` — Maven Central)
 
 ```xml
-<repositories>
-    <repository>
-        <id>github-openshield</id>
-        <url>https://maven.pkg.github.com/open-shield/open-shield</url>
-    </repository>
-</repositories>
-
 <dependency>
-    <groupId>io.openshield</groupId>
+    <groupId>cloud.openshield</groupId>
     <artifactId>openshield-spring-boot-starter</artifactId>
-    <version>0.9.0</version>
+    <version>1.0.0</version>
 </dependency>
 ```
 
-*(Air-gapped / zero-token builds can also vendor the signed JARs directly from [GitHub Releases](https://github.com/open-shield/open-shield/releases) — see [PUBLISHING.md](./PUBLISHING.md).)*
+*(Also mirrored to [GitHub Packages](https://maven.pkg.github.com/open-shield/open-shield) and [GitHub Releases](https://github.com/open-shield/open-shield/releases) for air-gapped / vendored builds — see [PUBLISHING.md](./PUBLISHING.md).)*
 
 #### 2. Configure (`application.yml`)
 
@@ -97,7 +90,7 @@ openshield:
 npm install @open-shield/nextjs
 
 # Or directly from GitHub Releases (zero auth required)
-npm install https://github.com/open-shield/open-shield/releases/download/v0.9.0/openshield-nextjs-0.9.0.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v1.0.0/openshield-nextjs-1.0.0.tgz
 ```
 
 ```ts

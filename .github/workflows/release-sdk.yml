@@ -54,6 +54,34 @@ jobs:
           cp openshield-core/target/openshield-core-*.jar dist-release/
           cp openshield-spring-boot-starter/target/openshield-spring-boot-starter-*.jar dist-release/
 
+      - name: Publish Java SDKs to Maven Central (Sonatype Central Portal)
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+          MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          if [ -n "${MAVEN_CENTRAL_USERNAME:-}" ] && [ -n "${MAVEN_CENTRAL_TOKEN:-}" ] && [ -n "${MAVEN_GPG_PRIVATE_KEY:-}" ]; then
+            echo "Importing GPG signing key and publishing cloud.openshield artifacts to Maven Central..."
+            printf '%s\n' "$MAVEN_GPG_PRIVATE_KEY" | gpg --batch --import
+            cat > /tmp/central-maven-settings.xml <<'EOF'
+          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+            <servers>
+              <server>
+                <id>central</id>
+                <username>${env.MAVEN_CENTRAL_USERNAME}</username>
+                <password>${env.MAVEN_CENTRAL_TOKEN}</password>
+              </server>
+            </servers>
+          </settings>
+          EOF
+            mvn -B -ntp -s /tmp/central-maven-settings.xml -Prelease,central deploy \
+              -DskipTests \
+              -Dgpg.passphrase="${MAVEN_GPG_PASSPHRASE}"
+          else
+            echo "::notice title=Maven Central secrets not configured yet::Skipping Maven Central publish. Configure MAVEN_CENTRAL_USERNAME, MAVEN_CENTRAL_TOKEN, MAVEN_GPG_PRIVATE_KEY, and MAVEN_GPG_PASSPHRASE in GitHub Repository Secrets to auto-publish cloud.openshield:* to Maven Central."
+          fi
+
       - name: Build, Pack & Publish @open-shield/nextjs
         working-directory: packages/nextjs
         env:

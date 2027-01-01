@@ -4,14 +4,14 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>io.openshield</groupId>
+    <groupId>cloud.openshield</groupId>
     <artifactId>openshield-parent</artifactId>
-    <version>0.9.0</version>
+    <version>1.0.0</version>
     <packaging>pom</packaging>
 
     <name>OpenShield Parent</name>
     <description>Plug-and-play zero-latency runtime application security shield and GDPR/AI Control Plane for modern SaaS and APIs.</description>
-    <url>https://github.com/open-shield/open-shield</url>
+    <url>https://openshield.cloud</url>
 
     <licenses>
         <license>
@@ -68,7 +68,7 @@
                 <scope>import</scope>
             </dependency>
             <dependency>
-                <groupId>io.openshield</groupId>
+                <groupId>cloud.openshield</groupId>
                 <artifactId>openshield-core</artifactId>
                 <version>${project.version}</version>
             </dependency>
@@ -138,6 +138,45 @@
                                 </goals>
                             </execution>
                         </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>central</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-gpg-plugin</artifactId>
+                        <version>3.2.7</version>
+                        <executions>
+                            <execution>
+                                <id>sign-artifacts</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>sign</goal>
+                                </goals>
+                                <configuration>
+                                    <gpgArguments>
+                                        <arg>--pinentry-mode</arg>
+                                        <arg>loopback</arg>
+                                    </gpgArguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.sonatype.central</groupId>
+                        <artifactId>central-publishing-maven-plugin</artifactId>
+                        <version>0.12.0</version>
+                        <extensions>true</extensions>
+                        <configuration>
+                            <publishingServerId>central</publishingServerId>
+                            <autoPublish>true</autoPublish>
+                            <waitUntil>published</waitUntil>
+                        </configuration>
                     </plugin>
                 </plugins>
             </build>

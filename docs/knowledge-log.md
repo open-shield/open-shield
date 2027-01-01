@@ -5,6 +5,11 @@ Whenever a permanent rule emerges here, promote a 1–2 line guardrail to the ow
 
 ---
 
+## 2027-01-01 — OpenShield v1.0.0 GA & Maven Central Namespace (`cloud.openshield`)
+- **Context**: `openshield.io` is unavailable for DNS TXT verification on Sonatype Central Portal, while `openshield.cloud` is available and matches the **OpenShield Cloud** brand.
+- **Decision**: Migrated Maven coordinates (`<groupId>`) from `io.openshield` to `cloud.openshield` while preserving Java package names (`io.openshield.*`) for 100% source/import compatibility. Added a dedicated `central` Maven profile (`maven-gpg-plugin:3.2.7` + `central-publishing-maven-plugin:0.12.0`, `autoPublish=true`) and conditional Maven Central publish step in `.github/workflows/release-sdk.yml`.
+- **Invariant**: Keep `release` (sources + javadoc, no GPG required) and `central` (GPG + Central Portal) as separate profiles so local `mvn -Prelease clean verify` and GitHub Packages deploys work without local GPG keys.
+
 ## 2027-01-01 — Ring 6 Sentinel Live Streaming Surgical Directives & Fleet Privacy Seed (`v0.9.0`)
 - **Context**: Multi-instance deployments needed real-time cross-pod mitigation from `openshield-cloud` (`OpenShield Sentinel` EU AI SOC) without ever exporting raw client IPs or blocking request threads.
 - **Decision**: Added deterministic Zero-PII fleet seed derivation (`SHA-256("openshield-fleet-privacy-v1:" + hmacSecret)` first 16 bytes hex, byte-for-byte identical across Java and TypeScript), `quarantinedActorHashes` (with `00:00 UTC` previous-day hash continuity check), `temporaryRouteRules` (`BlockReason.SENTINEL_ROUTE_THROTTLE` `HTTP 429` reusing `TokenBucketStore`), `~1s` debounced out-of-band anomaly fast-flush, and Cloud-adaptive `recommendedSyncSeconds`.

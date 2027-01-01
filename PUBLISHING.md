@@ -1,6 +1,6 @@
 # OpenShield SDK Distribution & Commercial Release Guide
 
-This document explains how **OpenShield** (`io.openshield` & `@open-shield/nextjs`) is packaged, released, and distributed to B2B customers under the **Open-Core** model.
+This document explains how **OpenShield** (`cloud.openshield` & `@open-shield/nextjs`) is packaged, released, and distributed to B2B customers under the **Open-Core** model.
 
 ---
 
@@ -8,14 +8,14 @@ This document explains how **OpenShield** (`io.openshield` & `@open-shield/nextj
 
 | Tier | Artifacts / Components | License | Commercial Role |
 | :--- | :--- | :--- | :--- |
-| **Data Plane SDKs** (In-App Runtime) | `io.openshield:openshield-core`, `io.openshield:openshield-spring-boot-starter`, `@open-shield/nextjs` | **Apache-2.0** ([`LICENSE`](./LICENSE)) | Frictionless developer adoption, auditable zero-PII code, zero added network latency, zero vendor lock-in anxiety for enterprise CISOs. |
+| **Data Plane SDKs** (In-App Runtime) | `cloud.openshield:openshield-core`, `cloud.openshield:openshield-spring-boot-starter`, `@open-shield/nextjs` | **Apache-2.0** ([`LICENSE`](./LICENSE)) | Frictionless developer adoption, auditable zero-PII code, zero added network latency, zero vendor lock-in anxiety for enterprise CISOs. |
 | **Control Plane & Enterprise Suite** | Hosted Multi-Tenant Security Console, Fleet Policy Sync (`ControlPlaneSyncClient` cloud receiver), Slack/Webhook SIEM connectors, Managed GDPR Art. 32 / NIS2 Attestation Vault | **Commercial SaaS / Enterprise License** | Paid recurring B2B subscription (Pro / Business / Enterprise tiers). |
 
 ---
 
 ## 2. Distribution Channels Configured Out of the Box
 
-Every tagged release (`vX.Y.Z`, e.g. `v0.9.0`) triggers [`.github/workflows/release-sdk.yml`](./.github/workflows/release-sdk.yml), which publishes across **three channels simultaneously**:
+Every tagged release (`vX.Y.Z`, e.g. `v1.0.0`) triggers [`.github/workflows/release-sdk.yml`](./.github/workflows/release-sdk.yml), which publishes across **four channels simultaneously** (GitHub Releases, GitHub Packages, Maven Central, and npm):
 
 ### Channel A — GitHub Releases (Universal Zero-Token Install + `SHA256SUMS.txt`)
 - Automatically attaches:
@@ -25,7 +25,7 @@ Every tagged release (`vX.Y.Z`, e.g. `v0.9.0`) triggers [`.github/workflows/rele
   - `SHA256SUMS.txt` (cryptographic integrity checksums)
 - **Next.js customers can install immediately with zero credentials**:
   ```bash
-  npm install https://github.com/open-shield/open-shield/releases/download/v0.9.0/openshield-nextjs-0.9.0.tgz
+  npm install https://github.com/open-shield/open-shield/releases/download/v1.0.0/openshield-nextjs-1.0.0.tgz
   ```
 - **Hermetic / Air-Gapped Spring Boot customers** can vendor the Maven repository layout in one command:
   ```bash
@@ -44,11 +44,11 @@ Every tagged release (`vX.Y.Z`, e.g. `v0.9.0`) triggers [`.github/workflows/rele
   3. Add it to GitHub at **Settings -> Secrets and variables -> Actions -> New repository secret** named `NPM_TOKEN`.
   4. Re-run the `Release OpenShield SDKs` workflow (or push the next `v0.4.x` tag).
 
-### Channel D — Public Maven Central (Optional Upgrade via Sonatype Central Portal)
-When ready to publish `io.openshield` to Maven Central (`repo1.maven.org`) so Java customers don't even need a `<repositories>` block:
-1. Verify namespace `io.openshield` (or `io.github.oraziospada17`) on [central.sonatype.com](https://central.sonatype.com/).
-2. Our `release` profile in [`pom.xml`](./pom.xml) already generates all required Maven Central metadata (`<licenses>`, `<developers>`, `<scm>`, `-sources.jar`, and `-javadoc.jar`).
-3. Add `maven-gpg-plugin` + `central-publishing-maven-plugin` using GitHub Secrets (`MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_TOKEN`, `MAVEN_GPG_PRIVATE_KEY`, `MAVEN_GPG_PASSPHRASE`).
+### Channel D — Public Maven Central (`cloud.openshield` via Sonatype Central Portal)
+Configured in [`pom.xml`](./pom.xml) (`central` profile with `maven-gpg-plugin:3.2.7` + `central-publishing-maven-plugin:0.12.0`) and [`.github/workflows/release-sdk.yml`](./.github/workflows/release-sdk.yml) so Java customers can install `cloud.openshield:openshield-spring-boot-starter` with zero `<repositories>` config:
+1. Verify namespace `cloud.openshield` on [central.sonatype.com](https://central.sonatype.com/) via DNS TXT record on `openshield.cloud`.
+2. Generate a Sonatype Central **User Token** (`MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_TOKEN`) and a GPG signing keypair (`gpg --full-generate-key`, publish public key to `keys.openpgp.org`).
+3. Add 4 GitHub Repository Secrets (`MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_TOKEN`, `MAVEN_GPG_PRIVATE_KEY`, `MAVEN_GPG_PASSPHRASE`) and run the `Release OpenShield SDKs` workflow (or push a `vX.Y.Z` tag).
 
 ---
 

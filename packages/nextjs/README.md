@@ -29,7 +29,7 @@ Plug-and-play, zero-dependency runtime application security shield for **Next.js
 npm install @open-shield/nextjs
 
 # Or directly from a signed GitHub Release tarball
-npm install https://github.com/open-shield/open-shield/releases/download/v0.9.0/openshield-nextjs-0.9.0.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v1.0.0/openshield-nextjs-1.0.0.tgz
 ```
 
 ### Protect Your Next.js Proxy

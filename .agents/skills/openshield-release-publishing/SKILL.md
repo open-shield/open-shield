@@ -10,7 +10,7 @@ description: >-
 
 # OpenShield Release & Multi-Channel Publishing Guide
 
-Every OpenShield release (`vX.Y.Z`) ships Java 21+ Maven artifacts (`io.openshield:*`) and the Next.js npm package (`@open-shield/nextjs`) in lockstep.
+Every OpenShield release (`vX.Y.Z`) ships Java 21+ Maven artifacts (`cloud.openshield:*`) and the Next.js npm package (`@open-shield/nextjs`) in lockstep.
 
 ---
 
@@ -63,4 +63,5 @@ Only when explicitly authorized by the user:
 4. GitHub Actions publishes:
    - Signed GitHub Release with JARs, `-sources.jar`, `-javadoc.jar`, `openshield-nextjs-X.Y.Z.tgz`, and `SHA256SUMS.txt`.
    - GitHub Packages Maven Registry (`https://maven.pkg.github.com/open-shield/open-shield`).
+   - Maven Central (`cloud.openshield:*` via `-Prelease,central`, GPG-signed, when `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_TOKEN`, `MAVEN_GPG_PRIVATE_KEY`, and `MAVEN_GPG_PASSPHRASE` are configured).
    - Public npm Registry (`@open-shield/nextjs` with OIDC `--provenance` when `NPM_TOKEN` is configured).

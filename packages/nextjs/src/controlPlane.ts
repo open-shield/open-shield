@@ -7,7 +7,7 @@ import {
 } from "./formShield.js";
 import type { BlockReason, SecurityEvent, ShieldMode } from "./types.js";
 
-export const OPENSHIELD_SDK_VERSION = "0.9.0";
+export const OPENSHIELD_SDK_VERSION = "1.0.0";
 
 export type SecurityGapSeverity = "HIGH" | "MEDIUM" | "LOW";
 
