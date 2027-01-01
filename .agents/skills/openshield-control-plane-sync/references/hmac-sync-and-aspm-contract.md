@@ -1,6 +1,6 @@
 # HMAC-SHA256 Cloud Sync & ASPM Wire Contract
 
-Canonical contract between `open-shield` SDKs (`v0.5.0+` / `v0.8.1`) and `openshield-cloud` (`POST /api/v1/sync`).
+Canonical contract between `open-shield` SDKs (`v0.5.0+` / `v0.9.0`) and `openshield-cloud` (`POST /api/v1/sync`).
 
 ## 1. HTTP Headers (`POST /api/v1/sync`)
 
@@ -75,6 +75,7 @@ Canonical contract between `open-shield` SDKs (`v0.5.0+` / `v0.8.1`) and `opensh
   "accepted": true,
   "projectId": "medflow-prod",
   "policyVersion": 7,
+  "recommendedSyncSeconds": 10,
   "serverTime": "2026-12-30T18:30:00.120Z",
   "desiredPolicy": {
     "mode": "enforce",
@@ -83,7 +84,26 @@ Canonical contract between `open-shield` SDKs (`v0.5.0+` / `v0.8.1`) and `opensh
     "quarantinedIps": [
       { "ip": "203.0.113.88", "banSeconds": 86400, "reason": "nuclei-scanner-wave" }
     ],
-    "pardonedActorHashes": ["act_8f31c90a4d12e77b"]
+    "pardonedActorHashes": ["act_8f31c90a4d12e77b"],
+    "quarantinedActorHashes": [
+      {
+        "actorHash": "act_7d41e90b33a18c02",
+        "banSeconds": 7200,
+        "expiresAtEpochSeconds": 1767126900,
+        "reason": "sentinel-multi-pod-bola"
+      }
+    ],
+    "temporaryRouteRules": [
+      {
+        "id": "srr_a1b2c3d4",
+        "method": "POST",
+        "pathPrefix": "/api/v1/auth/login",
+        "maxRequests": 6,
+        "windowSeconds": 60,
+        "expiresAtEpochSeconds": 1767121500,
+        "reason": "sentinel-credential-stuffing"
+      }
+    ]
   }
 }
 ```

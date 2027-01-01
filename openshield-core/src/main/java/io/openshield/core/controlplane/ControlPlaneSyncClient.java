@@ -1,5 +1,7 @@
 package io.openshield.core.controlplane;
 
+import io.openshield.core.privacy.PrivacyIpHasher;
+
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.net.URI;
@@ -35,6 +37,7 @@ public final class ControlPlaneSyncClient {
     private final String projectId;
     private final String apiKey;
     private final byte[] hmacSecretBytes;
+    private final String fleetPrivacySeed;
     private final HttpClient httpClient;
 
     public ControlPlaneSyncClient(
@@ -46,10 +49,12 @@ public final class ControlPlaneSyncClient {
         this.endpointUrl = (endpointUrl == null) ? "" : endpointUrl.trim();
         this.projectId = (projectId == null || projectId.isBlank()) ? "default-project" : projectId.trim();
         this.apiKey = (apiKey == null) ? "" : apiKey.trim();
-        String effectiveSecret = (hmacSecret == null || hmacSecret.isBlank())
-                ? "openshield-unsigned-local"
-                : hmacSecret.trim();
+        boolean hasExplicitSecret = hmacSecret != null && !hmacSecret.isBlank();
+        String effectiveSecret = hasExplicitSecret
+                ? hmacSecret.trim()
+                : "openshield-unsigned-local";
         this.hmacSecretBytes = effectiveSecret.getBytes(StandardCharsets.UTF_8);
+        this.fleetPrivacySeed = hasExplicitSecret ? PrivacyIpHasher.deriveFleetPrivacySeed(effectiveSecret) : "";
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(4))
                 .build();
@@ -61,6 +66,10 @@ public final class ControlPlaneSyncClient {
 
     public String projectId() {
         return projectId;
+    }
+
+    public String fleetPrivacySeed() {
+        return fleetPrivacySeed;
     }
 
     public String computeHmacSignature(long epochSeconds, String jsonPayload) {

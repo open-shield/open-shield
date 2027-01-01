@@ -41,7 +41,9 @@ function buildBlockedResponse(decision: ShieldDecision): Response {
   const detail =
     status === 401
       ? "Anomalous automated activity was detected on this session. Please sign in again to continue."
-      : decision.reason === "PRE_AUTH_BURST" || decision.reason === "COST_QUOTA_EXCEEDED"
+      : decision.reason === "PRE_AUTH_BURST" ||
+          decision.reason === "COST_QUOTA_EXCEEDED" ||
+          decision.reason === "SENTINEL_ROUTE_THROTTLE"
         ? "Too many requests. Please wait before retrying."
         : "Access temporarily restricted by security policy.";
   const code =

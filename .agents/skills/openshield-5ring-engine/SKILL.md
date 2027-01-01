@@ -46,7 +46,8 @@ For the full Java <-> TypeScript file mapping, `BlockReason` catalog, and ring-b
 
 - **X-Forwarded-For Spoofing**: Always default to `RIGHTMOST_FORWARDED_FOR` (or `REMOTE_ADDR`)—never trust the leftmost `X-Forwarded-For` header supplied by the client.
 - **SSE Chunk Boundary Splits**: When modifying `AiOutputRedactor` or `aiPipeline.ts` streaming redaction, always keep the trailing lookbehind buffer so PII/canary tokens split across two SSE chunks cannot slip through.
-- **Observe vs Enforce**: In `OBSERVE` mode, threats MUST record metrics and emit `SecurityEvent` (`enforced = false`) without blocking the request or revoking sessions.
+- **Observe vs Enforce**: In `OBSERVE` mode, threats (including remote Sentinel `quarantinedActorHashes` and `temporaryRouteRules` -> `SENTINEL_ROUTE_THROTTLE`) MUST record metrics and emit `SecurityEvent` (`enforced = false`) without blocking the request or revoking sessions.
+- **Sentinel Protected Routes & `TRUSTED` NAT Immunity**: Dynamic `temporaryRouteRules` MUST never throttle `/`, `/health`, `/actuator*`, `/_next*`, `*/webhooks/*`, or `/api/v1/sync`, and `ActorTier.TRUSTED` MUST always bypass both `quarantinedActorHashes` and `temporaryRouteRules`.
 
 ---
 

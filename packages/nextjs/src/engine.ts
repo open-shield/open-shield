@@ -15,7 +15,72 @@ import type {
   TierQuotaConfig,
   TrustedQuotaBehavior,
 } from "./types.js";
-import { PrivacyIpHasher, sanitizePathForTelemetry, sha256Prefix16Hex } from "./privacy.js";
+import {
+  PrivacyIpHasher,
+  deriveFleetPrivacySeed,
+  sanitizePathForTelemetry,
+  sha256Prefix16Hex,
+} from "./privacy.js";
+
+export { deriveFleetPrivacySeed };
+
+export interface RemoteActorQuarantineEntry {
+  readonly actorHash: string;
+  readonly expiresAtMillis: number;
+  readonly banSeconds: number;
+  readonly reason: string;
+}
+
+export interface ActiveTemporaryRouteRule {
+  readonly id: string;
+  readonly method: string;
+  readonly normalizedPathPrefix: string;
+  readonly maxRequests: number;
+  readonly windowSeconds: number;
+  readonly expiresAtMillis: number;
+  readonly reason: string;
+}
+
+export interface SentinelActorQuarantineInput {
+  readonly actorHash: string;
+  readonly banSeconds: number;
+  readonly expiresAtEpochSeconds?: number | null;
+  readonly reason?: string;
+}
+
+export interface SentinelTemporaryRouteRuleInput {
+  readonly id: string;
+  readonly method?: string;
+  readonly pathPrefix: string;
+  readonly maxRequests: number;
+  readonly windowSeconds: number;
+  readonly expiresAtEpochSeconds?: number | null;
+  readonly reason?: string;
+}
+
+/**
+ * Returns `true` if the path is hard-protected from Sentinel dynamic route throttling
+ * (root, health probes, Actuator, Next.js static bundles, webhooks, and Control Plane sync endpoints).
+ */
+export function isProtectedFromRouteThrottle(rawPath: string | null | undefined): boolean {
+  if (!rawPath || !rawPath.trim()) return true;
+  const clean = (rawPath.split("?")[0] ?? "").trim().toLowerCase();
+  return (
+    clean.length === 0 ||
+    clean === "/" ||
+    clean === "/health" ||
+    clean.startsWith("/health/") ||
+    clean === "/livez" ||
+    clean === "/readyz" ||
+    clean.startsWith("/actuator") ||
+    clean.startsWith("/_next") ||
+    clean.startsWith("/static/") ||
+    clean === "/favicon.ico" ||
+    clean.includes("/webhooks/") ||
+    clean.startsWith("/api/v1/sync") ||
+    clean.startsWith("/api/sync/")
+  );
+}
 
 export const DEFAULT_HONEYPOT_EXACT_PATHS = [
   "/.env",
@@ -491,8 +556,12 @@ export class ShieldEngine {
     AI_OUTPUT_PII_REDACTED: 0,
     AI_RAG_INDIRECT_INJECTION: 0,
     AI_CANARY_LEAK: 0,
+    SENTINEL_ROUTE_THROTTLE: 0,
   };
   private readonly recentEvents: SecurityEvent[] = [];
+  private remoteActorQuarantines = new Map<string, RemoteActorQuarantineEntry>();
+  private remoteTemporaryRouteRules: ActiveTemporaryRouteRule[] = [];
+  private anomalySignalListener: (() => void) | null = null;
 
   constructor(options: NextShieldOptions = {}) {
     this.enabled = options.enabled ?? true;
@@ -602,6 +671,11 @@ export class ShieldEngine {
         const remaining = Math.max(1, Math.ceil((active.untilMillis - now) / 1000));
         return this.makeViolation("QUARANTINED", 403, remaining, active.strikeCount, active.matchedRule);
       }
+      const sentinelBan = this.findRemoteActorQuarantine(clientIp, null, now);
+      if (sentinelBan) {
+        const remaining = Math.max(1, Math.ceil((sentinelBan.expiresAtMillis - now) / 1000));
+        return this.makeViolation("QUARANTINED", 403, remaining, 1, `sentinel:${sentinelBan.reason}`);
+      }
     }
 
     const trap = this.inspectPath(rawPath);
@@ -675,6 +749,20 @@ export class ShieldEngine {
       }
     }
 
+    if (!deferIpQuarantineToPostAuth && !this.isAllowlistedIp(clientIp)) {
+      const routeDecision = this.evaluateSentinelRouteRules(
+        upperMethod,
+        rawPath,
+        clientIp,
+        null,
+        ipKey,
+        now,
+      );
+      if (routeDecision) {
+        return routeDecision;
+      }
+    }
+
     return ALLOW_DECISION;
   }
 
@@ -725,6 +813,15 @@ export class ShieldEngine {
           remainingTokens: 0,
         };
       }
+      const sentinelBan = this.findRemoteActorQuarantine(clientIp, actorId, now);
+      if (sentinelBan) {
+        const remaining = Math.max(1, Math.ceil((sentinelBan.expiresAtMillis - now) / 1000));
+        return {
+          decision: this.makeViolation("QUARANTINED", 403, remaining, 1, `sentinel:${sentinelBan.reason}`),
+          limitCapacity: 0,
+          remainingTokens: 0,
+        };
+      }
     }
 
     if (this.isSafeExcluded(rawPath)) {
@@ -732,6 +829,20 @@ export class ShieldEngine {
     }
 
     const actorBaseKey = actorId ? `usr:${actorId}` : ipKey;
+
+    if (tier !== "TRUSTED" && !this.isAllowlistedIp(clientIp)) {
+      const sentinelRouteDecision = this.evaluateSentinelRouteRules(
+        upperMethod,
+        rawPath,
+        clientIp,
+        actorId,
+        actorBaseKey,
+        now,
+      );
+      if (sentinelRouteDecision) {
+        return { decision: sentinelRouteDecision, limitCapacity: 0, remainingTokens: 0 };
+      }
+    }
 
     // Distinct-Resource Anti-Exfiltration DLP
     if (this.exfiltrationEnabled) {
@@ -987,15 +1098,88 @@ export class ShieldEngine {
 
   pardonByActorHash(actorHash: string): boolean {
     if (!actorHash?.trim()) return false;
-    const trimmed = actorHash.trim();
+    const trimmed = actorHash.trim().toLowerCase();
+    const pardonedRemote = this.remoteActorQuarantines.delete(trimmed);
     const keys = this.actorHashIndex.get(trimmed, this.clock());
-    if (!keys || keys.length === 0) return false;
+    if (!keys || keys.length === 0) return pardonedRemote;
     for (const k of keys) {
       this.quarantines.delete(k);
       this.errorCounter.reset(k);
     }
     this.actorHashIndex.delete(trimmed);
     return true;
+  }
+
+  adoptFleetPrivacySeedIfUnconfigured(derivedSeed?: string | null): boolean {
+    return this.hasher.adoptFleetSeedIfUnconfigured(derivedSeed);
+  }
+
+  onAnomalySignal(listener: (() => void) | null): void {
+    this.anomalySignalListener = listener;
+  }
+
+  syncSentinelDirectives(
+    actorDirectives?: readonly SentinelActorQuarantineInput[] | null,
+    routeDirectives?: readonly SentinelTemporaryRouteRuleInput[] | null,
+  ): void {
+    const now = this.clock();
+    if (Array.isArray(actorDirectives)) {
+      const nextMap = new Map<string, RemoteActorQuarantineEntry>();
+      for (const d of actorDirectives) {
+        if (!d?.actorHash || nextMap.size >= 256) continue;
+        const hash = d.actorHash.trim().toLowerCase();
+        if (!/^act_[0-9a-f]{16}$/.test(hash)) continue;
+        const banSec = Math.max(60, Math.min(86_400, Math.trunc(Number(d.banSeconds) || 1800)));
+        const expMillis =
+          typeof d.expiresAtEpochSeconds === "number" && d.expiresAtEpochSeconds > 0
+            ? d.expiresAtEpochSeconds * 1000
+            : now + banSec * 1000;
+        if (expMillis > now) {
+          nextMap.set(hash, {
+            actorHash: hash,
+            expiresAtMillis: expMillis,
+            banSeconds: banSec,
+            reason: d.reason?.trim() || "sentinel-actor-quarantine",
+          });
+        }
+      }
+      this.remoteActorQuarantines = nextMap;
+    }
+
+    if (Array.isArray(routeDirectives)) {
+      const nextRules: ActiveTemporaryRouteRule[] = [];
+      for (const d of routeDirectives) {
+        if (!d?.pathPrefix || nextRules.length >= 32) continue;
+        const prefix = d.pathPrefix.trim();
+        if (!prefix.startsWith("/") || isProtectedFromRouteThrottle(prefix)) continue;
+        const maxReq = Math.max(2, Math.trunc(Number(d.maxRequests) || 30));
+        const winSec = Math.max(10, Math.min(3_600, Math.trunc(Number(d.windowSeconds) || 60)));
+        const expMillis =
+          typeof d.expiresAtEpochSeconds === "number" && d.expiresAtEpochSeconds > 0
+            ? d.expiresAtEpochSeconds * 1000
+            : now + 1_800_000;
+        if (expMillis > now) {
+          nextRules.push({
+            id: d.id?.trim() || `srr_${nextRules.length + 1}`,
+            method: d.method?.trim().toUpperCase() || "*",
+            normalizedPathPrefix: prefix.toLowerCase(),
+            maxRequests: maxReq,
+            windowSeconds: winSec,
+            expiresAtMillis: expMillis,
+            reason: d.reason?.trim() || "sentinel-route-throttle",
+          });
+        }
+      }
+      this.remoteTemporaryRouteRules = nextRules;
+    }
+  }
+
+  activeSentinelActorQuarantines(): ReadonlyMap<string, RemoteActorQuarantineEntry> {
+    return this.remoteActorQuarantines;
+  }
+
+  activeSentinelRouteRules(): readonly ActiveTemporaryRouteRule[] {
+    return this.remoteTemporaryRouteRules;
   }
 
   currentMode(): ShieldMode {
@@ -1173,6 +1357,82 @@ export class ShieldEngine {
     }
   }
 
+  private findRemoteActorQuarantine(
+    clientIp: string,
+    actorId: string | null,
+    nowMillis: number,
+  ): RemoteActorQuarantineEntry | null {
+    if (this.remoteActorQuarantines.size === 0 || !clientIp?.trim()) {
+      return null;
+    }
+    const lookup = (hash: string): RemoteActorQuarantineEntry | null => {
+      const entry = this.remoteActorQuarantines.get(hash);
+      return entry && entry.expiresAtMillis > nowMillis ? entry : null;
+    };
+    const m1 = lookup(this.hasher.anonymize(clientIp, nowMillis));
+    if (m1) return m1;
+    const m2 = lookup(this.hasher.anonymizeForPreviousUtcDay(clientIp, nowMillis));
+    if (m2) return m2;
+    if (actorId?.trim()) {
+      const composite = `${clientIp}|${actorId}`;
+      const m3 = lookup(this.hasher.anonymize(composite, nowMillis));
+      if (m3) return m3;
+      return lookup(this.hasher.anonymizeForPreviousUtcDay(composite, nowMillis));
+    }
+    return null;
+  }
+
+  private evaluateSentinelRouteRules(
+    upperMethod: string,
+    rawPath: string,
+    clientIp: string,
+    actorId: string | null,
+    actorBaseKey: string,
+    nowMillis: number,
+  ): ShieldDecision | null {
+    if (this.remoteTemporaryRouteRules.length === 0 || isProtectedFromRouteThrottle(rawPath)) {
+      return null;
+    }
+    const cleanPath = ((rawPath || "/").split("?")[0] ?? "/").toLowerCase();
+    for (const rule of this.remoteTemporaryRouteRules) {
+      if (rule.expiresAtMillis <= nowMillis) continue;
+      if (rule.method !== "*" && rule.method !== upperMethod) continue;
+      if (!cleanPath.startsWith(rule.normalizedPathPrefix)) continue;
+
+      const refillPerSec = rule.maxRequests / rule.windowSeconds;
+      const res = this.tokenBuckets.tryConsume(
+        `sentinel-route:${rule.id}:${actorBaseKey}`,
+        rule.maxRequests,
+        refillPerSec,
+        1,
+        nowMillis,
+      );
+      if (!res.allowed) {
+        const ruleLabel = `sentinel-route:${rule.id}(${rule.maxRequests}/${rule.windowSeconds}s)`;
+        const decision = this.makeViolation(
+          "SENTINEL_ROUTE_THROTTLE",
+          429,
+          res.retryAfterSeconds,
+          1,
+          ruleLabel,
+        );
+        this.emit(
+          "SENTINEL_ROUTE_THROTTLED",
+          "SENTINEL_ROUTE_THROTTLE",
+          upperMethod,
+          rawPath,
+          actorId ? `${clientIp}|${actorId}` : clientIp,
+          1,
+          res.retryAfterSeconds,
+          ruleLabel,
+          nowMillis,
+        );
+        return decision;
+      }
+    }
+    return null;
+  }
+
   private findRouteRule(upperMethod: string, rawPath: string): RouteQuotaRule | undefined {
     const cleanPath = ((rawPath || "/").split("?")[0] ?? "/").toLowerCase();
     return this.routeRules.find((rule) => {
@@ -1327,6 +1587,13 @@ export class ShieldEngine {
         this.onEvent(event);
       } catch {
         // Never disrupt user traffic on telemetry callback failure.
+      }
+    }
+    if (this.anomalySignalListener) {
+      try {
+        this.anomalySignalListener();
+      } catch {
+        // Fast-flush notification must never disrupt request threads.
       }
     }
   }

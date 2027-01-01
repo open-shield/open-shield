@@ -20,15 +20,15 @@ For the exact wire JSON schema, HTTP signature headers, and `AttackSurfaceAdviso
 ## 1. Core Architectural Invariants
 
 1. **Out-of-Band & Fail-Open Network Resilience**:
-   - Heartbeat sync (`ControlPlaneAutoSyncLifecycle` every `syncIntervalSeconds`, default `30s`, or `controlPlane.syncWithCloud()`) MUST NEVER block incoming application requests.
+   - Heartbeat sync (`ControlPlaneAutoSyncLifecycle` every `syncIntervalSeconds`, default `30s`, adaptive `recommendedSyncSeconds` `10s` during active Sentinel incidents, plus `~1s` debounced fast-flush on new `SecurityEvent`) MUST NEVER block incoming application requests.
    - Network timeouts (`4s` connect / `5s` request) or Cloud unavailability return `SyncOutcome(configured=true, delivered=false, ...)` while the local `ShieldEngine` continues enforcing its active policy with zero degradation.
 2. **Cryptographic Authentication (`HMAC-SHA256`)**:
    - Canonical signed string: `<epochSeconds>.<rawJsonPayload>` using UTF-8 `hmacSecret`.
    - Header `X-OpenShield-Signature: sha256=<hex>` paired with `X-OpenShield-Timestamp: <epochSeconds>` (`±300s` replay window enforced by `openshield-cloud`), `X-OpenShield-Project`, and `X-OpenShield-Key`.
-3. **Monotonic `policyVersion` Hot-Swap**:
-   - `applyRemotePolicy(RemoteFleetPolicy)` applies remote `mode` (`OBSERVE`/`ENFORCE`), `underAttackLockdown`, `allowlistedIps`, `quarantinedIps`, and `pardonedActorHashes` **only** when `remote.policyVersion > this.appliedPolicyVersion`.
-4. **GDPR Art. 25 Zero-PII Guarantee**:
-   - Heartbeat `recentEvents` only emit `act_<16hex>` daily-salted SHA-256 actor hashes and query-stripped `sanitizedPath` (never query strings, raw IPs, headers, or request bodies).
+3. **Monotonic `policyVersion` Hot-Swap & Declarative Rollback (`v0.9.0`)**:
+   - `applyRemotePolicy(RemoteFleetPolicy)` applies remote `mode` (`OBSERVE`/`ENFORCE`), `underAttackLockdown`, `allowlistedIps`, `quarantinedIps`, `pardonedActorHashes`, `quarantinedActorHashes` (with `00:00 UTC` rollover continuity), and `temporaryRouteRules` (`SENTINEL_ROUTE_THROTTLE`, hard-excluding `/`, `/health`, `/actuator*`, `/_next*`, `*/webhooks/*`, `/api/v1/sync`) **only** when `remote.policyVersion > this.appliedPolicyVersion`.
+4. **GDPR Art. 25 Zero-PII Guarantee & Fleet Seed**:
+   - Heartbeat `recentEvents` only emit `act_<16hex>` daily-salted SHA-256 actor hashes and query-stripped `sanitizedPath`. When `hmacSecret` is configured without a custom `privacySaltSeed`, Java and TypeScript derive `SHA-256("openshield-fleet-privacy-v1:" + hmacSecret)` (`32` hex chars) so `act_<16hex>` correlates across replicas without sharing raw IPs.
 5. **Module 5B — Runtime Attack Surface & Security Gap Advisor (`AttackSurfaceAdvisor`)**:
    - Cross-references live discovered routes (`SpringAttackSurfaceScanner` in Spring Boot; `analyzeAttackSurface` in Next.js) against active `ShieldConfig`.
    - Flags `OBSERVE` mode, disabled BOLA/CSRF guards, uncovered sensitive entity routes (`patients`, `invoices`, `files`, `documents`, `records`, etc.), unthrottled public mutation endpoints, and unmetered `/ai/` or `/llm/` routes.

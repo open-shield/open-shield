@@ -19,13 +19,58 @@ public record RemoteFleetPolicy(
         Boolean underAttackLockdown,
         List<String> allowlistedIps,
         List<QuarantineDirective> quarantinedIps,
-        List<String> pardonedActorHashes
+        List<String> pardonedActorHashes,
+        List<ActorHashQuarantineDirective> quarantinedActorHashes,
+        List<TemporaryRouteRuleDirective> temporaryRouteRules,
+        Integer recommendedSyncSeconds
 ) {
     private static final int MAX_SYNC_RESPONSE_CHARS = 65_536;
+    private static final int MAX_REMOTE_ACTOR_HASH_QUARANTINES = 256;
+    private static final int MAX_REMOTE_ROUTE_RULES = 32;
+
+    public RemoteFleetPolicy(
+            long policyVersion,
+            ShieldMode mode,
+            Boolean underAttackLockdown,
+            List<String> allowlistedIps,
+            List<QuarantineDirective> quarantinedIps,
+            List<String> pardonedActorHashes
+    ) {
+        this(
+                policyVersion,
+                mode,
+                underAttackLockdown,
+                allowlistedIps,
+                quarantinedIps,
+                pardonedActorHashes,
+                null,
+                null,
+                null
+        );
+    }
 
     public record QuarantineDirective(
             String ip,
             long banSeconds,
+            String reason
+    ) {
+    }
+
+    public record ActorHashQuarantineDirective(
+            String actorHash,
+            long banSeconds,
+            Long expiresAtEpochSeconds,
+            String reason
+    ) {
+    }
+
+    public record TemporaryRouteRuleDirective(
+            String id,
+            String method,
+            String pathPrefix,
+            int maxRequests,
+            int windowSeconds,
+            Long expiresAtEpochSeconds,
             String reason
     ) {
     }
@@ -101,17 +146,110 @@ public record RemoteFleetPolicy(
                 }
             }
 
+            List<ActorHashQuarantineDirective> actorHashQuarantines = null;
+            if (policyMap.containsKey("quarantinedActorHashes")
+                    && policyMap.get("quarantinedActorHashes") instanceof List<?> rawActorQuar) {
+                actorHashQuarantines = new ArrayList<>();
+                for (Object item : rawActorQuar) {
+                    if (actorHashQuarantines.size() >= MAX_REMOTE_ACTOR_HASH_QUARANTINES) {
+                        break;
+                    }
+                    if (item instanceof Map<?, ?> qm && qm.get("actorHash") instanceof String rawHash) {
+                        String hash = rawHash.trim().toLowerCase(Locale.ROOT);
+                        if (isValidActorHash(hash)) {
+                            long banSec = Math.max(60L, Math.min(86_400L, asLong(qm.get("banSeconds"), 1800L)));
+                            long expEpoch = asLong(qm.get("expiresAtEpochSeconds"), 0L);
+                            String reason = (qm.get("reason") instanceof String r && !r.isBlank())
+                                    ? r.trim()
+                                    : "sentinel-actor-quarantine";
+                            actorHashQuarantines.add(new ActorHashQuarantineDirective(
+                                    hash,
+                                    banSec,
+                                    expEpoch > 0L ? expEpoch : null,
+                                    reason
+                            ));
+                        }
+                    }
+                }
+            }
+
+            List<TemporaryRouteRuleDirective> tempRouteRules = null;
+            if (policyMap.containsKey("temporaryRouteRules")
+                    && policyMap.get("temporaryRouteRules") instanceof List<?> rawRules) {
+                tempRouteRules = new ArrayList<>();
+                for (Object item : rawRules) {
+                    if (tempRouteRules.size() >= MAX_REMOTE_ROUTE_RULES) {
+                        break;
+                    }
+                    if (item instanceof Map<?, ?> rm && rm.get("pathPrefix") instanceof String rawPrefix) {
+                        String prefix = rawPrefix.trim();
+                        if (!prefix.startsWith("/") || prefix.length() <= 1) {
+                            continue;
+                        }
+                        String id = (rm.get("id") instanceof String rawId && !rawId.isBlank())
+                                ? rawId.trim()
+                                : "srr_" + (tempRouteRules.size() + 1);
+                        String method = (rm.get("method") instanceof String rawMethod && !rawMethod.isBlank())
+                                ? rawMethod.trim().toUpperCase(Locale.ROOT)
+                                : "*";
+                        int maxReq = (int) Math.max(2L, Math.min(100_000L, asLong(rm.get("maxRequests"), 30L)));
+                        int winSec = (int) Math.max(10L, Math.min(3_600L, asLong(rm.get("windowSeconds"), 60L)));
+                        long expEpoch = asLong(rm.get("expiresAtEpochSeconds"), 0L);
+                        String reason = (rm.get("reason") instanceof String r && !r.isBlank())
+                                ? r.trim()
+                                : "sentinel-route-throttle";
+                        tempRouteRules.add(new TemporaryRouteRuleDirective(
+                                id,
+                                method,
+                                prefix,
+                                maxReq,
+                                winSec,
+                                expEpoch > 0L ? expEpoch : null,
+                                reason
+                        ));
+                    }
+                }
+            }
+
+            Integer recommendedSyncSec = null;
+            Object rawRecSync = root.containsKey("recommendedSyncSeconds")
+                    ? root.get("recommendedSyncSeconds")
+                    : policyMap.get("recommendedSyncSeconds");
+            if (rawRecSync != null) {
+                long parsedSec = asLong(rawRecSync, 0L);
+                if (parsedSec >= 5L && parsedSec <= 120L) {
+                    recommendedSyncSec = (int) parsedSec;
+                }
+            }
+
             return new RemoteFleetPolicy(
                     version,
                     mode,
                     lockdown,
                     allowlist != null ? List.copyOf(allowlist) : null,
                     List.copyOf(quarantines),
-                    List.copyOf(pardons)
+                    List.copyOf(pardons),
+                    actorHashQuarantines != null ? List.copyOf(actorHashQuarantines) : null,
+                    tempRouteRules != null ? List.copyOf(tempRouteRules) : null,
+                    recommendedSyncSec
             );
         } catch (RuntimeException ignored) {
             return null;
         }
+    }
+
+    private static boolean isValidActorHash(String hash) {
+        if (hash == null || hash.length() != 20 || !hash.startsWith("act_")) {
+            return false;
+        }
+        for (int i = 4; i < 20; i++) {
+            char c = hash.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!hex) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static long asLong(Object val, long fallback) {

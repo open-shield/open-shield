@@ -1,5 +1,6 @@
 package io.openshield.core;
 
+import io.openshield.core.controlplane.RemoteFleetPolicy;
 import io.openshield.core.internal.BoundedTtlStore;
 import io.openshield.core.internal.DistinctResourceTracker;
 import io.openshield.core.internal.HoneypotMatcher;
@@ -18,8 +19,11 @@ import io.openshield.core.telemetry.ShieldMetricsSnapshot;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,6 +45,28 @@ public final class ShieldEngine {
     ) {
     }
 
+    public record RemoteActorQuarantine(
+            String actorHash,
+            long expiresAtMillis,
+            long banSeconds,
+            String reason
+    ) {
+        public long remainingSeconds(long nowMillis) {
+            return Math.max(1L, (expiresAtMillis - nowMillis + 999L) / 1000L);
+        }
+    }
+
+    public record ActiveTemporaryRouteRule(
+            String id,
+            String method,
+            String normalizedPathPrefix,
+            int maxRequests,
+            int windowSeconds,
+            long expiresAtMillis,
+            String reason
+    ) {
+    }
+
     private final ShieldConfig config;
     private final Clock clock;
     private final SecurityEventSink eventSink;
@@ -58,6 +84,9 @@ public final class ShieldEngine {
     private volatile ShieldMode runtimeMode;
     private volatile boolean underAttackLockdown;
     private final Set<String> allowlistedIps = ConcurrentHashMap.newKeySet();
+    private volatile Map<String, RemoteActorQuarantine> remoteActorQuarantines = Map.of();
+    private volatile List<ActiveTemporaryRouteRule> remoteTemporaryRouteRules = List.of();
+    private volatile Runnable anomalySignalListener = null;
 
     public ShieldEngine(ShieldConfig config) {
         this(config, SecurityEventSink.NO_OP, CompromisedSessionHandler.NO_OP, Clock.systemUTC());
@@ -155,6 +184,123 @@ public final class ShieldEngine {
         return clientIp != null && allowlistedIps.contains(clientIp.trim());
     }
 
+    /**
+     * Adopts a deterministic Zero-PII fleet privacy seed derived from the Control Plane HMAC secret
+     * when no explicit {@code privacySaltSeed} was configured.
+     */
+    public boolean adoptFleetPrivacySeedIfUnconfigured(String derivedSeed) {
+        return ipHasher.adoptFleetSeedIfUnconfigured(derivedSeed);
+    }
+
+    /**
+     * Registers an out-of-band non-blocking callback triggered when a new security event is emitted
+     * so Control Plane heartbeats can micro-flush within {@code ~1s}.
+     */
+    public void onAnomalySignal(Runnable listener) {
+        this.anomalySignalListener = listener;
+    }
+
+    /**
+     * Returns {@code true} if the path is hard-protected from Sentinel dynamic route throttling
+     * (root, health probes, Actuator, static bundles, webhooks, and Control Plane sync endpoints).
+     */
+    public static boolean isProtectedFromRouteThrottle(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) {
+            return true;
+        }
+        int q = rawPath.indexOf('?');
+        String clean = ((q >= 0) ? rawPath.substring(0, q) : rawPath).trim().toLowerCase(Locale.ROOT);
+        return clean.isEmpty()
+                || "/".equals(clean)
+                || "/health".equals(clean)
+                || clean.startsWith("/health/")
+                || "/livez".equals(clean)
+                || "/readyz".equals(clean)
+                || clean.startsWith("/actuator")
+                || clean.startsWith("/_next")
+                || clean.startsWith("/static/")
+                || "/favicon.ico".equals(clean)
+                || clean.contains("/webhooks/")
+                || clean.startsWith("/api/v1/sync")
+                || clean.startsWith("/api/sync/");
+    }
+
+    /**
+     * Reconciles active Sentinel surgical Zero-PII actor-hash quarantines and temporary route throttles
+     * pushed from OpenShield Cloud, immediately releasing any entries removed via 1-Click Rollback.
+     */
+    public void syncSentinelDirectives(
+            List<RemoteFleetPolicy.ActorHashQuarantineDirective> actorDirectives,
+            List<RemoteFleetPolicy.TemporaryRouteRuleDirective> routeDirectives
+    ) {
+        long nowMillis = clock.millis();
+        if (actorDirectives != null) {
+            Map<String, RemoteActorQuarantine> nextActors = new LinkedHashMap<>();
+            for (RemoteFleetPolicy.ActorHashQuarantineDirective d : actorDirectives) {
+                if (d == null || d.actorHash() == null || d.actorHash().isBlank() || nextActors.size() >= 256) {
+                    continue;
+                }
+                String hash = d.actorHash().trim().toLowerCase(Locale.ROOT);
+                long banSec = Math.max(60L, Math.min(86_400L, d.banSeconds()));
+                long expMillis = (d.expiresAtEpochSeconds() != null && d.expiresAtEpochSeconds() > 0L)
+                        ? d.expiresAtEpochSeconds() * 1000L
+                        : nowMillis + (banSec * 1000L);
+                if (expMillis > nowMillis) {
+                    String reason = (d.reason() != null && !d.reason().isBlank())
+                            ? d.reason().trim()
+                            : "sentinel-actor-quarantine";
+                    nextActors.put(hash, new RemoteActorQuarantine(hash, expMillis, banSec, reason));
+                }
+            }
+            this.remoteActorQuarantines = Map.copyOf(nextActors);
+        }
+
+        if (routeDirectives != null) {
+            List<ActiveTemporaryRouteRule> nextRules = new ArrayList<>();
+            for (RemoteFleetPolicy.TemporaryRouteRuleDirective d : routeDirectives) {
+                if (d == null || d.pathPrefix() == null || nextRules.size() >= 32) {
+                    continue;
+                }
+                String prefix = d.pathPrefix().trim();
+                if (!prefix.startsWith("/") || isProtectedFromRouteThrottle(prefix)) {
+                    continue;
+                }
+                int maxReq = Math.max(2, d.maxRequests());
+                int winSec = Math.max(10, Math.min(3_600, d.windowSeconds()));
+                long expMillis = (d.expiresAtEpochSeconds() != null && d.expiresAtEpochSeconds() > 0L)
+                        ? d.expiresAtEpochSeconds() * 1000L
+                        : nowMillis + 1_800_000L;
+                if (expMillis > nowMillis) {
+                    String id = (d.id() != null && !d.id().isBlank()) ? d.id().trim() : "srr_" + (nextRules.size() + 1);
+                    String method = (d.method() != null && !d.method().isBlank())
+                            ? d.method().trim().toUpperCase(Locale.ROOT)
+                            : "*";
+                    String reason = (d.reason() != null && !d.reason().isBlank())
+                            ? d.reason().trim()
+                            : "sentinel-route-throttle";
+                    nextRules.add(new ActiveTemporaryRouteRule(
+                            id,
+                            method,
+                            prefix.toLowerCase(Locale.ROOT),
+                            maxReq,
+                            winSec,
+                            expMillis,
+                            reason
+                    ));
+                }
+            }
+            this.remoteTemporaryRouteRules = List.copyOf(nextRules);
+        }
+    }
+
+    public Map<String, RemoteActorQuarantine> activeSentinelActorQuarantines() {
+        return remoteActorQuarantines;
+    }
+
+    public List<ActiveTemporaryRouteRule> activeSentinelRouteRules() {
+        return remoteTemporaryRouteRules;
+    }
+
     public void manualQuarantineIp(String clientIp, long banSeconds, String reasonLabel) {
         if (clientIp == null || clientIp.isBlank()) {
             return;
@@ -190,7 +336,22 @@ public final class ShieldEngine {
     }
 
     public ShieldDecision evaluateRequest(ShieldRequestContext context) {
-        return evaluatePreAuth(context, false);
+        ShieldDecision pre = evaluatePreAuth(context, false);
+        if (!pre.allowed() || context == null || !config.enabled() || "OPTIONS".equals(context.method())) {
+            return pre;
+        }
+        if (context.actorTier() != ActorTier.TRUSTED
+                && !isAllowlistedIp(context.clientIp())
+                && !honeypotMatcher.isSafeExcludedPath(context.rawPath())) {
+            String actorBaseKey = (context.authenticatedActorId() != null)
+                    ? userActorKey(context.authenticatedActorId())
+                    : ipActorKey(context.clientIp());
+            ShieldDecision routeDecision = evaluateSentinelRouteRules(context, actorBaseKey, clock.millis());
+            if (routeDecision != null) {
+                return routeDecision;
+            }
+        }
+        return pre;
     }
 
     /**
@@ -245,6 +406,23 @@ public final class ShieldEngine {
                         activeBan.remainingSeconds(nowMillis),
                         activeBan.strikeCount(),
                         activeBan.matchedRule()
+                );
+                metricsRecorder.recordViolation(BlockReason.QUARANTINED, !decision.allowed());
+                return decision;
+            }
+            RemoteActorQuarantine sentinelBan = findRemoteActorQuarantine(
+                    context.clientIp(),
+                    context.authenticatedActorId(),
+                    nowMillis
+            );
+            if (sentinelBan != null) {
+                ShieldDecision decision = ShieldDecision.violation(
+                        activeMode,
+                        BlockReason.QUARANTINED,
+                        403,
+                        sentinelBan.remainingSeconds(nowMillis),
+                        1,
+                        "sentinel:" + sentinelBan.reason()
                 );
                 metricsRecorder.recordViolation(BlockReason.QUARANTINED, !decision.allowed());
                 return decision;
@@ -392,6 +570,23 @@ public final class ShieldEngine {
                 metricsRecorder.recordViolation(BlockReason.QUARANTINED, !decision.allowed());
                 return new QuotaDecision(decision, 0, 0);
             }
+            RemoteActorQuarantine sentinelBan = findRemoteActorQuarantine(
+                    context.clientIp(),
+                    context.authenticatedActorId(),
+                    nowMillis
+            );
+            if (sentinelBan != null) {
+                ShieldDecision decision = ShieldDecision.violation(
+                        runtimeMode,
+                        BlockReason.QUARANTINED,
+                        403,
+                        sentinelBan.remainingSeconds(nowMillis),
+                        1,
+                        "sentinel:" + sentinelBan.reason()
+                );
+                metricsRecorder.recordViolation(BlockReason.QUARANTINED, !decision.allowed());
+                return new QuotaDecision(decision, 0, 0);
+            }
         }
 
         if (honeypotMatcher.isSafeExcludedPath(context.rawPath())) {
@@ -401,6 +596,13 @@ public final class ShieldEngine {
         String actorBaseKey = (context.authenticatedActorId() != null)
                 ? userActorKey(context.authenticatedActorId())
                 : ipKey;
+
+        if (tier != ActorTier.TRUSTED && !isAllowlistedIp(context.clientIp())) {
+            ShieldDecision sentinelRouteDecision = evaluateSentinelRouteRules(context, actorBaseKey, nowMillis);
+            if (sentinelRouteDecision != null) {
+                return new QuotaDecision(sentinelRouteDecision, 0, 0);
+            }
+        }
 
         // 2. Anti-Exfiltration DLP: count DISTINCT protected records (e.g. distinct patient charts)
         //    accessed per session/actor. Normal human work (many API calls on 3-8 charts) passes effortlessly;
@@ -617,10 +819,18 @@ public final class ShieldEngine {
         if (actorHash == null || actorHash.isBlank()) {
             return false;
         }
-        String trimmed = actorHash.trim();
+        String trimmed = actorHash.trim().toLowerCase(Locale.ROOT);
+        boolean pardonedRemote = false;
+        Map<String, RemoteActorQuarantine> currentRemote = this.remoteActorQuarantines;
+        if (currentRemote.containsKey(trimmed)) {
+            Map<String, RemoteActorQuarantine> copy = new LinkedHashMap<>(currentRemote);
+            copy.remove(trimmed);
+            this.remoteActorQuarantines = Map.copyOf(copy);
+            pardonedRemote = true;
+        }
         List<String> keys = actorHashIndex.getIfPresent(trimmed, clock.millis());
         if (keys == null || keys.isEmpty()) {
-            return false;
+            return pardonedRemote;
         }
         for (String key : keys) {
             quarantineRegistry.pardon(key);
@@ -837,6 +1047,99 @@ public final class ShieldEngine {
         return null;
     }
 
+    private RemoteActorQuarantine findRemoteActorQuarantine(
+            String clientIp,
+            String authenticatedActorId,
+            long nowMillis
+    ) {
+        Map<String, RemoteActorQuarantine> snapshot = this.remoteActorQuarantines;
+        if (snapshot.isEmpty() || clientIp == null || clientIp.isBlank()) {
+            return null;
+        }
+        RemoteActorQuarantine match = lookupActiveRemoteBan(snapshot, ipHasher.anonymize(clientIp), nowMillis);
+        if (match != null) {
+            return match;
+        }
+        match = lookupActiveRemoteBan(snapshot, ipHasher.anonymizeForPreviousUtcDay(clientIp), nowMillis);
+        if (match != null) {
+            return match;
+        }
+        if (authenticatedActorId != null && !authenticatedActorId.isBlank()) {
+            String composite = clientIp + "|" + authenticatedActorId;
+            match = lookupActiveRemoteBan(snapshot, ipHasher.anonymize(composite), nowMillis);
+            if (match != null) {
+                return match;
+            }
+            return lookupActiveRemoteBan(snapshot, ipHasher.anonymizeForPreviousUtcDay(composite), nowMillis);
+        }
+        return null;
+    }
+
+    private static RemoteActorQuarantine lookupActiveRemoteBan(
+            Map<String, RemoteActorQuarantine> snapshot,
+            String actorHash,
+            long nowMillis
+    ) {
+        RemoteActorQuarantine entry = snapshot.get(actorHash);
+        return (entry != null && entry.expiresAtMillis() > nowMillis) ? entry : null;
+    }
+
+    private ShieldDecision evaluateSentinelRouteRules(
+            ShieldRequestContext context,
+            String actorBaseKey,
+            long nowMillis
+    ) {
+        List<ActiveTemporaryRouteRule> rules = this.remoteTemporaryRouteRules;
+        if (rules.isEmpty() || isProtectedFromRouteThrottle(context.rawPath())) {
+            return null;
+        }
+        int qIdx = context.rawPath().indexOf('?');
+        String cleanPath = ((qIdx >= 0) ? context.rawPath().substring(0, qIdx) : context.rawPath())
+                .toLowerCase(Locale.ROOT);
+        for (ActiveTemporaryRouteRule rule : rules) {
+            if (rule.expiresAtMillis() <= nowMillis) {
+                continue;
+            }
+            if (!"*".equals(rule.method()) && !rule.method().equals(context.method())) {
+                continue;
+            }
+            if (!cleanPath.startsWith(rule.normalizedPathPrefix())) {
+                continue;
+            }
+            double refillPerSec = (double) rule.maxRequests() / (double) rule.windowSeconds();
+            TokenBucketStore.ConsumeResult res = tokenBucketStore.tryConsume(
+                    "sentinel-route:" + rule.id() + ":" + actorBaseKey,
+                    rule.maxRequests(),
+                    refillPerSec,
+                    1,
+                    nowMillis
+            );
+            if (!res.allowed()) {
+                String ruleLabel = "sentinel-route:" + rule.id() + "(" + rule.maxRequests() + "/" + rule.windowSeconds() + "s)";
+                ShieldDecision violation = ShieldDecision.violation(
+                        runtimeMode,
+                        BlockReason.SENTINEL_ROUTE_THROTTLE,
+                        429,
+                        res.retryAfterSeconds(),
+                        1,
+                        ruleLabel
+                );
+                metricsRecorder.recordViolation(BlockReason.SENTINEL_ROUTE_THROTTLE, !violation.allowed());
+                emitEvent(
+                        SecurityEventType.SENTINEL_ROUTE_THROTTLED,
+                        BlockReason.SENTINEL_ROUTE_THROTTLE,
+                        context,
+                        1,
+                        res.retryAfterSeconds(),
+                        ruleLabel,
+                        nowMillis
+                );
+                return violation;
+            }
+        }
+        return null;
+    }
+
     private static boolean isSuspiciousEnumerationStatus(int status) {
         return status == 401 || status == 403 || status == 404;
     }
@@ -888,6 +1191,14 @@ public final class ShieldEngine {
             eventSink.emit(event);
         } catch (RuntimeException ignored) {
             // Telemetry sink errors must never crash or fail-closed legitimate application traffic.
+        }
+        Runnable signal = this.anomalySignalListener;
+        if (signal != null && type != SecurityEventType.QUARANTINED_REQUEST_DROPPED) {
+            try {
+                signal.run();
+            } catch (RuntimeException ignored) {
+                // Fast-flush notification must never disrupt request threads.
+            }
         }
     }
 }

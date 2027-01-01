@@ -17,8 +17,8 @@ Plug-and-play, zero-dependency runtime application security shield for **Next.js
 4. **Ring 4 — Bidirectional AI Pipeline, Unicode Smuggling & Denial-of-Wallet Shield**
    - `createAiPromptShield` & `createAiBidirectionalPipeline` strip invisible Unicode Tag characters (`U+E0000..U+E007F`), sanitize untrusted RAG chunks, redact streaming SSE PII leaks, detect canary token exfiltration, and wrap untrusted inputs in **Spotlighting** boundaries.
    - `createAiWalletShield` enforces atomic Per-Actor Daily Caps and a Global Daily Hard Kill-Switch in micro-currency (`1 EUR/USD = 1_000_000 micros`).
-5. **Ring 5 — Live Control Plane, ASPM Gap Advisor & GDPR Pseudonymized Telemetry**
-   - `createControlPlaneManager` & `analyzeAttackSurface` compute a 0–100 Security Posture Score (`A+` to `D`), surface live route configuration gaps, run isolated 5-Ring Diagnostic Self-Tests in microseconds, hot-swap `observe` <-> `enforce` via HMAC-SHA256 Cloud Sync, and anonymize client IPs via daily-salted `SHA-256` (`act_<16hex>`).
+5. **Ring 5 & Ring 6 — Live Control Plane, ASPM Gap Advisor & Sentinel Surgical Directives**
+   - `createControlPlaneManager` & `analyzeAttackSurface` compute a 0–100 Security Posture Score (`A+` to `D`), surface live route configuration gaps, run isolated 5-Ring Diagnostic Self-Tests in microseconds, hot-swap `observe` <-> `enforce`, enforce Zero-PII cross-instance `quarantinedActorHashes` (`act_<16hex>`) and TTL-bounded `temporaryRouteRules` pushed by **OpenShield Sentinel Live AI**, and micro-flush anomalies in `~1s`.
 
 ## Quick Start (`src/proxy.ts` in Next.js 16)
 
@@ -29,7 +29,7 @@ Plug-and-play, zero-dependency runtime application security shield for **Next.js
 npm install @open-shield/nextjs
 
 # Or directly from a signed GitHub Release tarball
-npm install https://github.com/open-shield/open-shield/releases/download/v0.8.1/openshield-nextjs-0.8.1.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v0.9.0/openshield-nextjs-0.9.0.tgz
 ```
 
 ### Protect Your Next.js Proxy

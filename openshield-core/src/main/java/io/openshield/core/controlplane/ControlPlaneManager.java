@@ -43,7 +43,7 @@ import java.util.UUID;
  */
 public final class ControlPlaneManager {
 
-    public static final String SDK_VERSION = "0.8.1";
+    public static final String SDK_VERSION = "0.9.0";
 
     private final ShieldEngine engine;
     private final AiWalletShield walletShield;
@@ -52,6 +52,7 @@ public final class ControlPlaneManager {
     private final Clock clock;
     private final String instanceId = "inst_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
     private volatile long appliedPolicyVersion = 0L;
+    private volatile int recommendedSyncSeconds = 0;
     private volatile Instant lastSyncedAt = null;
     private volatile boolean lastSyncDelivered = false;
     private volatile List<AttackSurfaceAdvisor.DiscoveredEndpoint> discoveredEndpoints = List.of();
@@ -74,6 +75,9 @@ public final class ControlPlaneManager {
                 : new ControlPlaneSyncClient("", "local-saas", "", "");
         this.offensiveScannerTrapEnabled = offensiveScannerTrapEnabled;
         this.clock = (clock != null) ? clock : Clock.systemUTC();
+        if (!this.syncClient.fleetPrivacySeed().isEmpty()) {
+            this.engine.adoptFleetPrivacySeedIfUnconfigured(this.syncClient.fleetPrivacySeed());
+        }
     }
 
     public ShieldEngine engine() {
@@ -90,6 +94,15 @@ public final class ControlPlaneManager {
 
     public long appliedPolicyVersion() {
         return appliedPolicyVersion;
+    }
+
+    public int recommendedSyncSeconds() {
+        return recommendedSyncSeconds;
+    }
+
+    public int effectiveSyncIntervalSeconds(int configuredDefaultSeconds) {
+        int rec = this.recommendedSyncSeconds;
+        return (rec >= 5 && rec <= 120) ? rec : Math.max(5, configuredDefaultSeconds);
     }
 
     public Instant lastSyncedAt() {
@@ -194,6 +207,13 @@ public final class ControlPlaneManager {
             for (String actorHash : policy.pardonedActorHashes()) {
                 engine.pardonByActorHash(actorHash);
             }
+        }
+        engine.syncSentinelDirectives(
+                policy.quarantinedActorHashes(),
+                policy.temporaryRouteRules()
+        );
+        if (policy.recommendedSyncSeconds() != null && policy.recommendedSyncSeconds() >= 5) {
+            this.recommendedSyncSeconds = policy.recommendedSyncSeconds();
         }
         this.appliedPolicyVersion = policy.policyVersion();
         return true;

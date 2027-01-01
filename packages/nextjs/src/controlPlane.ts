@@ -1,4 +1,4 @@
-import { ShieldEngine } from "./engine.js";
+import { ShieldEngine, deriveFleetPrivacySeed } from "./engine.js";
 import { createAiPromptShield, createAiWalletShield } from "./aiShield.js";
 import {
   createFormShield,
@@ -7,7 +7,7 @@ import {
 } from "./formShield.js";
 import type { BlockReason, SecurityEvent, ShieldMode } from "./types.js";
 
-export const OPENSHIELD_SDK_VERSION = "0.8.1";
+export const OPENSHIELD_SDK_VERSION = "0.9.0";
 
 export type SecurityGapSeverity = "HIGH" | "MEDIUM" | "LOW";
 
@@ -233,6 +233,23 @@ export interface RemoteQuarantineDirective {
   readonly reason?: string;
 }
 
+export interface RemoteActorHashQuarantineDirective {
+  readonly actorHash: string;
+  readonly banSeconds: number;
+  readonly expiresAtEpochSeconds?: number | null;
+  readonly reason?: string;
+}
+
+export interface RemoteTemporaryRouteRuleDirective {
+  readonly id: string;
+  readonly method?: string;
+  readonly pathPrefix: string;
+  readonly maxRequests: number;
+  readonly windowSeconds: number;
+  readonly expiresAtEpochSeconds?: number | null;
+  readonly reason?: string;
+}
+
 export interface RemoteFleetPolicy {
   readonly policyVersion: number;
   readonly mode?: ShieldMode;
@@ -240,6 +257,9 @@ export interface RemoteFleetPolicy {
   readonly allowlistedIps?: readonly string[];
   readonly quarantinedIps?: readonly RemoteQuarantineDirective[];
   readonly pardonedActorHashes?: readonly string[];
+  readonly quarantinedActorHashes?: readonly RemoteActorHashQuarantineDirective[];
+  readonly temporaryRouteRules?: readonly RemoteTemporaryRouteRuleDirective[];
+  readonly recommendedSyncSeconds?: number;
 }
 
 export interface CloudHeartbeatPayload {
@@ -284,6 +304,7 @@ export interface CloudSyncOutcome {
   readonly attemptedAt: string;
   readonly policyApplied: boolean;
   readonly appliedPolicyVersion: number;
+  readonly recommendedSyncSeconds?: number;
 }
 
 function computeGrade(score: number): "A+" | "A" | "B" | "C" | "D" {
@@ -343,6 +364,12 @@ export function createControlPlaneManager(options: {
   readonly apiKey?: string;
   readonly syncSecret?: string;
   readonly instanceId?: string;
+  readonly autoSync?: {
+    readonly enabled?: boolean;
+    readonly baseIntervalSeconds?: number;
+    readonly fastFlushDebounceMs?: number;
+    readonly fetchImpl?: typeof fetch;
+  };
 }) {
   const { engine } = options;
   const scannerEnabled = options.offensiveScannerTrapEnabled ?? true;
@@ -350,9 +377,19 @@ export function createControlPlaneManager(options: {
   const endpointUrl = options.endpointUrl?.trim() ?? "";
   const projectId = options.projectId?.trim() || "default-project";
   const apiKey = options.apiKey?.trim() ?? "";
+  const hasExplicitSecret = Boolean(options.syncSecret?.trim());
   const syncSecret = options.syncSecret?.trim() || "openshield-unsigned-local";
   const instanceId = options.instanceId?.trim() || randomInstanceId();
   let appliedPolicyVersion = 0;
+  let recommendedSyncSeconds = 0;
+  let anomalyPending = false;
+  let lastSyncCompletedAtMs = 0;
+  let fastFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  let periodicTimer: ReturnType<typeof setTimeout> | null = null;
+
+  if (hasExplicitSecret) {
+    engine.adoptFleetPrivacySeedIfUnconfigured(deriveFleetPrivacySeed(syncSecret));
+  }
 
   function evaluatePosture(): ShieldPostureReport {
     const snap = engine.snapshot();
@@ -463,6 +500,14 @@ export function createControlPlaneManager(options: {
         }
       }
     }
+    engine.syncSentinelDirectives(policy.quarantinedActorHashes, policy.temporaryRouteRules);
+    if (
+      typeof policy.recommendedSyncSeconds === "number" &&
+      policy.recommendedSyncSeconds >= 5 &&
+      policy.recommendedSyncSeconds <= 120
+    ) {
+      recommendedSyncSeconds = Math.trunc(policy.recommendedSyncSeconds);
+    }
     appliedPolicyVersion = policy.policyVersion;
     return true;
   }
@@ -504,12 +549,131 @@ export function createControlPlaneManager(options: {
     };
   }
 
+  function effectiveSyncIntervalSeconds(defaultSeconds = 30): number {
+    return recommendedSyncSeconds >= 5 && recommendedSyncSeconds <= 120
+      ? recommendedSyncSeconds
+      : Math.max(5, defaultSeconds);
+  }
+
+  async function executeSyncWithCloud(fetchImpl: typeof fetch = globalThis.fetch): Promise<CloudSyncOutcome> {
+    const now = new Date();
+    if (!endpointUrl || (!endpointUrl.startsWith("https://") && !endpointUrl.startsWith("http://"))) {
+      return {
+        configured: false,
+        delivered: false,
+        httpStatus: 0,
+        attemptedAt: now.toISOString(),
+        policyApplied: false,
+        appliedPolicyVersion,
+      };
+    }
+    const epochSec = Math.floor(now.getTime() / 1000);
+    const body = JSON.stringify(buildHeartbeatPayload(now));
+    const signature = await computeControlPlaneHmac(syncSecret, epochSec, body);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json; charset=utf-8",
+      [HEADER_OPENSHIELD_PROJECT]: projectId,
+      [HEADER_OPENSHIELD_TIMESTAMP]: String(epochSec),
+      [HEADER_OPENSHIELD_SIGNATURE]: signature,
+    };
+    if (apiKey) {
+      headers[HEADER_OPENSHIELD_KEY] = apiKey;
+    }
+    try {
+      const res = await fetchImpl(endpointUrl, {
+        method: "POST",
+        headers,
+        body,
+      });
+      const ok = res.status >= 200 && res.status < 300;
+      let policyApplied = false;
+      if (ok) {
+        const json = (await res.json().catch(() => null)) as {
+          policyVersion?: number;
+          recommendedSyncSeconds?: number;
+          desiredPolicy?: Omit<RemoteFleetPolicy, "policyVersion">;
+        } | null;
+        if (
+          typeof json?.recommendedSyncSeconds === "number" &&
+          json.recommendedSyncSeconds >= 5 &&
+          json.recommendedSyncSeconds <= 120
+        ) {
+          recommendedSyncSeconds = Math.trunc(json.recommendedSyncSeconds);
+        }
+        if (json?.desiredPolicy && typeof json.policyVersion === "number") {
+          policyApplied = applyRemotePolicy({
+            policyVersion: json.policyVersion,
+            recommendedSyncSeconds: json.recommendedSyncSeconds,
+            ...json.desiredPolicy,
+          });
+        }
+      }
+      anomalyPending = false;
+      lastSyncCompletedAtMs = Date.now();
+      return {
+        configured: true,
+        delivered: ok,
+        httpStatus: res.status,
+        attemptedAt: now.toISOString(),
+        policyApplied,
+        appliedPolicyVersion,
+        recommendedSyncSeconds: recommendedSyncSeconds || undefined,
+      };
+    } catch {
+      return {
+        configured: true,
+        delivered: false,
+        httpStatus: 0,
+        attemptedAt: now.toISOString(),
+        policyApplied: false,
+        appliedPolicyVersion,
+      };
+    }
+  }
+
+  const fastFlushDebounceMs = Math.max(250, options.autoSync?.fastFlushDebounceMs ?? 1_000);
+  const baseIntervalSeconds = Math.max(5, options.autoSync?.baseIntervalSeconds ?? 30);
+
+  engine.onAnomalySignal(() => {
+    anomalyPending = true;
+    if (!options.autoSync?.enabled || !endpointUrl || fastFlushTimer !== null) {
+      return;
+    }
+    const elapsed = Date.now() - lastSyncCompletedAtMs;
+    const delay = elapsed >= fastFlushDebounceMs ? 150 : Math.max(150, fastFlushDebounceMs - elapsed);
+    fastFlushTimer = setTimeout(() => {
+      fastFlushTimer = null;
+      void executeSyncWithCloud(options.autoSync?.fetchImpl);
+    }, delay);
+    (fastFlushTimer as unknown as { unref?: () => void }).unref?.();
+  });
+
+  if (options.autoSync?.enabled && endpointUrl) {
+    const scheduleNext = () => {
+      const nextMs = effectiveSyncIntervalSeconds(baseIntervalSeconds) * 1000;
+      periodicTimer = setTimeout(async () => {
+        await executeSyncWithCloud(options.autoSync?.fetchImpl);
+        if (periodicTimer !== null) {
+          scheduleNext();
+        }
+      }, nextMs);
+      (periodicTimer as unknown as { unref?: () => void }).unref?.();
+    };
+    scheduleNext();
+  }
+
   return {
     instanceId,
 
     appliedPolicyVersion(): number {
       return appliedPolicyVersion;
     },
+
+    recommendedSyncSeconds(): number {
+      return recommendedSyncSeconds;
+    },
+
+    effectiveSyncIntervalSeconds,
 
     evaluatePosture,
 
@@ -521,67 +685,31 @@ export function createControlPlaneManager(options: {
       return computeControlPlaneHmac(syncSecret, epochSeconds, jsonBody);
     },
 
-    async syncWithCloud(fetchImpl: typeof fetch = globalThis.fetch): Promise<CloudSyncOutcome> {
-      const now = new Date();
-      if (!endpointUrl || (!endpointUrl.startsWith("https://") && !endpointUrl.startsWith("http://"))) {
-        return {
-          configured: false,
-          delivered: false,
-          httpStatus: 0,
-          attemptedAt: now.toISOString(),
-          policyApplied: false,
-          appliedPolicyVersion,
-        };
+    syncWithCloud: executeSyncWithCloud,
+
+    /**
+     * Opportunistic non-blocking sync helper for Next.js `after()` / serverless environments:
+     * flushes immediately (`~1s` debounce) when an anomaly event occurred, or every adaptive interval (`10s/30s`).
+     */
+    async maybeBackgroundSync(fetchImpl: typeof fetch = globalThis.fetch): Promise<CloudSyncOutcome | null> {
+      const nowMs = Date.now();
+      const elapsedMs = nowMs - lastSyncCompletedAtMs;
+      const dueByAnomaly = anomalyPending && elapsedMs >= fastFlushDebounceMs;
+      const dueByInterval = elapsedMs >= effectiveSyncIntervalSeconds(baseIntervalSeconds) * 1000;
+      if (!dueByAnomaly && !dueByInterval) {
+        return null;
       }
-      const epochSec = Math.floor(now.getTime() / 1000);
-      const body = JSON.stringify(buildHeartbeatPayload(now));
-      const signature = await computeControlPlaneHmac(syncSecret, epochSec, body);
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json; charset=utf-8",
-        [HEADER_OPENSHIELD_PROJECT]: projectId,
-        [HEADER_OPENSHIELD_TIMESTAMP]: String(epochSec),
-        [HEADER_OPENSHIELD_SIGNATURE]: signature,
-      };
-      if (apiKey) {
-        headers[HEADER_OPENSHIELD_KEY] = apiKey;
+      return executeSyncWithCloud(fetchImpl);
+    },
+
+    stopAutoSync(): void {
+      if (fastFlushTimer !== null) {
+        clearTimeout(fastFlushTimer);
+        fastFlushTimer = null;
       }
-      try {
-        const res = await fetchImpl(endpointUrl, {
-          method: "POST",
-          headers,
-          body,
-        });
-        const ok = res.status >= 200 && res.status < 300;
-        let policyApplied = false;
-        if (ok) {
-          const json = (await res.json().catch(() => null)) as {
-            policyVersion?: number;
-            desiredPolicy?: Omit<RemoteFleetPolicy, "policyVersion">;
-          } | null;
-          if (json?.desiredPolicy && typeof json.policyVersion === "number") {
-            policyApplied = applyRemotePolicy({
-              policyVersion: json.policyVersion,
-              ...json.desiredPolicy,
-            });
-          }
-        }
-        return {
-          configured: true,
-          delivered: ok,
-          httpStatus: res.status,
-          attemptedAt: now.toISOString(),
-          policyApplied,
-          appliedPolicyVersion,
-        };
-      } catch {
-        return {
-          configured: true,
-          delivered: false,
-          httpStatus: 0,
-          attemptedAt: now.toISOString(),
-          policyApplied: false,
-          appliedPolicyVersion,
-        };
+      if (periodicTimer !== null) {
+        clearTimeout(periodicTimer);
+        periodicTimer = null;
       }
     },
 

@@ -26,7 +26,8 @@ export type BlockReason =
   | "BOLA_IDOR_ATTEMPT"
   | "AI_OUTPUT_PII_REDACTED"
   | "AI_RAG_INDIRECT_INJECTION"
-  | "AI_CANARY_LEAK";
+  | "AI_CANARY_LEAK"
+  | "SENTINEL_ROUTE_THROTTLE";
 
 export type SecurityEventType =
   | "HONEYPOT_TRIGGERED"
@@ -45,7 +46,8 @@ export type SecurityEventType =
   | "BOLA_IDOR_BLOCKED"
   | "AI_OUTPUT_PII_REDACTED"
   | "AI_RAG_INDIRECT_INJECTION_BLOCKED"
-  | "AI_CANARY_LEAK_DETECTED";
+  | "AI_CANARY_LEAK_DETECTED"
+  | "SENTINEL_ROUTE_THROTTLED";
 
 export type IpResolutionStrategy =
   | "rightmost_forwarded_for"

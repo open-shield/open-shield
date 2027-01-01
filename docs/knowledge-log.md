@@ -5,6 +5,11 @@ Whenever a permanent rule emerges here, promote a 1–2 line guardrail to the ow
 
 ---
 
+## 2027-01-01 — Ring 6 Sentinel Live Streaming Surgical Directives & Fleet Privacy Seed (`v0.9.0`)
+- **Context**: Multi-instance deployments needed real-time cross-pod mitigation from `openshield-cloud` (`OpenShield Sentinel` EU AI SOC) without ever exporting raw client IPs or blocking request threads.
+- **Decision**: Added deterministic Zero-PII fleet seed derivation (`SHA-256("openshield-fleet-privacy-v1:" + hmacSecret)` first 16 bytes hex, byte-for-byte identical across Java and TypeScript), `quarantinedActorHashes` (with `00:00 UTC` previous-day hash continuity check), `temporaryRouteRules` (`BlockReason.SENTINEL_ROUTE_THROTTLE` `HTTP 429` reusing `TokenBucketStore`), `~1s` debounced out-of-band anomaly fast-flush, and Cloud-adaptive `recommendedSyncSeconds`.
+- **Invariants**: (1) `ActorTier.TRUSTED` always bypasses remote Sentinel actor quarantines and temporary route throttles; (2) `/`, `/health`, `/actuator*`, `/_next*`, `*/webhooks/*`, and `/api/v1/sync` are hard-excluded from dynamic route throttling; (3) `syncSentinelDirectives` reconciles declaratively so 1-Click Rollback in Console immediately clears removed directives across all pods.
+
 ## 2026-12-30 — Progressive Knowledge Architecture & Automated Drift Gate (`v0.8.1`)
 - **Context**: Rapid SDK releases (`v0.5.0` -> `v0.8.1`) caused README/PUBLISHING version snippets (`0.6.0`/`0.7.1`) and scope references (`@openshield/nextjs` vs `@open-shield/nextjs`) to lag behind code.
 - **Decision**: Introduced a 3-tier progressive knowledge hierarchy (`AGENTS.md` -> `.agents/skills/*/SKILL.md` + `references/` -> `docs/*` & public READMEs) backed by `.agents/scripts/verify-knowledge-sync.mjs` and an automatic Antigravity `Stop` lifecycle hook (`.agents/hooks.json`).

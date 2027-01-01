@@ -17,7 +17,7 @@ function rotr(x: number, n: number): number {
   return (x >>> n) | (x << (32 - n));
 }
 
-export function sha256Prefix16Hex(input: string): string {
+function sha256Words(input: string): Uint32Array {
   const bytes = new TextEncoder().encode(input);
   const bitLen = bytes.length * 8;
   const totalLen = (((bytes.length + 9 + 63) >> 6) << 6);
@@ -73,21 +73,58 @@ export function sha256Prefix16Hex(input: string): string {
     h7 = (h7 + h) >>> 0;
   }
 
+  return new Uint32Array([h0, h1, h2, h3, h4, h5, h6, h7]);
+}
+
+export function sha256Prefix16Hex(input: string): string {
+  const words = sha256Words(input);
   return (
-    h0.toString(16).padStart(8, "0") +
-    h1.toString(16).padStart(8, "0")
+    words[0]!.toString(16).padStart(8, "0") +
+    words[1]!.toString(16).padStart(8, "0")
   );
 }
 
+export function sha256Prefix32Hex(input: string): string {
+  const words = sha256Words(input);
+  return (
+    words[0]!.toString(16).padStart(8, "0") +
+    words[1]!.toString(16).padStart(8, "0") +
+    words[2]!.toString(16).padStart(8, "0") +
+    words[3]!.toString(16).padStart(8, "0")
+  );
+}
+
+/**
+ * Derives a deterministic 128-bit Zero-PII fleet privacy seed byte-for-byte identical
+ * to Java's `PrivacyIpHasher.deriveFleetPrivacySeed(hmacSecret)`.
+ */
+export function deriveFleetPrivacySeed(hmacSecret?: string | null): string {
+  if (!hmacSecret || !hmacSecret.trim()) {
+    return "";
+  }
+  return sha256Prefix32Hex(`openshield-fleet-privacy-v1:${hmacSecret.trim()}`);
+}
+
 export class PrivacyIpHasher {
-  private readonly seed: string;
+  private seed: string;
+  private readonly explicitSeedConfigured: boolean;
 
   constructor(configuredSeed?: string) {
     if (configuredSeed && configuredSeed.trim()) {
       this.seed = configuredSeed.trim();
+      this.explicitSeedConfigured = true;
     } else {
       this.seed = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+      this.explicitSeedConfigured = false;
     }
+  }
+
+  adoptFleetSeedIfUnconfigured(derivedSeed?: string | null): boolean {
+    if (this.explicitSeedConfigured || !derivedSeed || !derivedSeed.trim()) {
+      return false;
+    }
+    this.seed = derivedSeed.trim();
+    return true;
   }
 
   anonymize(rawActor: string, nowMillis: number): string {
@@ -96,6 +133,18 @@ export class PrivacyIpHasher {
     }
     const utcDay = new Date(nowMillis).toISOString().slice(0, 10);
     return `act_${sha256Prefix16Hex(`${this.seed}:${utcDay}:${rawActor.trim()}`)}`;
+  }
+
+  /**
+   * Computes yesterday's UTC pseudonymized actor hash solely for matching active Sentinel
+   * quarantines across the 00:00 UTC daily salt rollover boundary. Never emitted in telemetry.
+   */
+  anonymizeForPreviousUtcDay(rawActor: string, nowMillis: number): string {
+    if (!rawActor || !rawActor.trim()) {
+      return "act_unknown";
+    }
+    const prevUtcDay = new Date(nowMillis - 86_400_000).toISOString().slice(0, 10);
+    return `act_${sha256Prefix16Hex(`${this.seed}:${prevUtcDay}:${rawActor.trim()}`)}`;
   }
 }
 

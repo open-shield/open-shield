@@ -1,4 +1,4 @@
-# OpenShield Architecture & Cross-Repo Contracts (`v0.8.1`)
+# OpenShield Architecture & Cross-Repo Contracts (`v0.9.0`)
 
 Living technical reference for the **OpenShield** Open-Core Data Plane (`open-shield`) and its bidirectional runtime interface with the **OpenShield Cloud** Commercial Control Plane (`../openshield-cloud`).
 
@@ -30,7 +30,7 @@ Living technical reference for the **OpenShield** Open-Core Data Plane (`open-sh
 
 ---
 
-## 2. Defense Rings Summary (`v0.8.1`)
+## 2. Defense Rings Summary (`v0.9.0`)
 
 | Ring | Module | Core Primitives | Guarantees |
 | :--- | :--- | :--- | :--- |
@@ -40,6 +40,7 @@ Living technical reference for the **OpenShield** Open-Core Data Plane (`open-sh
 | **Ring 3** | Zero-CAPTCHA Form & Browser | `FormShield`, `BrowserSignalInspector` | Decoy fields + HMAC timing tokens (`ost1.<ts>.<mac>`), offensive scanner UA trap (`sqlmap`, `nuclei`, `nikto`), W3C `Sec-Fetch-Site` guard. |
 | **Ring 4** | Bidirectional AI & Wallet | `AiPromptShield`, `AiRagSanitizer`, `AiOutputRedactor`, `AiCanaryGuard`, `AiWalletShield` | `U+E0000` ASCII smuggling stripper, EN/IT jailbreak & RAG sanitizer, Spotlighting, streaming SSE PII redactor, canary leak detector, micro-currency daily cap. |
 | **Ring 5 & 5B** | Control Plane, ASPM & GDPR Vault | `ControlPlaneManager`, `ControlPlaneSyncClient`, `AttackSurfaceAdvisor` | Live `OBSERVE <-> ENFORCE` & Under-Attack Lockdown hot-swap, live route ASPM gap findings, SHA-256 GDPR Art. 32 / NIS2 audit attestation. |
+| **Ring 6** | Sentinel Live AI Surgical Defense | `deriveFleetPrivacySeed`, `quarantinedActorHashes`, `temporaryRouteRules` | `~1s` out-of-band anomaly micro-flush, cross-replica Zero-PII `act_<16hex>` quarantine (with `00:00 UTC` rollover continuity), TTL-bounded surgical route throttles (`SENTINEL_ROUTE_THROTTLE`), and 1-Click Rollback reconciliation. |
 
 ---
 
@@ -48,3 +49,4 @@ Living technical reference for the **OpenShield** Open-Core Data Plane (`open-sh
 1. **Zero-PII Gate**: Every actor identifier leaving the SDK (`recentEvents[].actorHash`) or accepted by `openshield-cloud` MUST conform to `^act_[0-9a-f]{16}$` (daily-salted SHA-256). Query parameters and fragments are stripped from `sanitizedPath`.
 2. **Idempotent Monotonic Policy Sync**: `RemoteFleetPolicy.policyVersion` is strictly monotonic per tenant project. SDK instances only apply `desiredPolicy` when `policyVersion > appliedPolicyVersion`.
 3. **ASPM Exact-Segment Rule**: `AttackSurfaceAdvisor` matches sensitive entities (`patient(s)`, `invoice(s)`, `file(s)`, `document(s)`, `record(s)`, etc.) by exact path segment and skips internal/webhook/sync prefixes (`/error`, `/actuator`, `/webhooks/`, `/api/sync/`).
+4. **Fleet-Consistent Zero-PII Seed & Surgical Guardrails (`v0.9.0`)**: When `controlPlane.hmacSecret` is configured and no custom `privacySaltSeed` is supplied, all instances derive `SHA-256("openshield-fleet-privacy-v1:" + hmacSecret)` (`32` hex chars) so `act_<16hex>` correlates across pods without sharing raw IPs. `ShieldEngine` hard-protects `/`, `/health`, `/actuator*`, `/_next*`, `*/webhooks/*`, and `/api/v1/sync` from dynamic route throttles and preserves `ActorTier.TRUSTED` NAT immunity.

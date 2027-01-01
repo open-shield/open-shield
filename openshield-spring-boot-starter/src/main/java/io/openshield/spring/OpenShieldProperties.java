@@ -6,6 +6,7 @@ import io.openshield.core.ShieldConfig;
 import io.openshield.core.ShieldMode;
 import io.openshield.core.TierQuotaConfig;
 import io.openshield.core.TrustedQuotaBehavior;
+import io.openshield.core.privacy.PrivacyIpHasher;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.ArrayList;
@@ -92,12 +93,16 @@ public class OpenShieldProperties {
             }
         }
 
+        String effectivePrivacySeed = (privacySaltSeed != null && !privacySaltSeed.isBlank())
+                ? privacySaltSeed
+                : PrivacyIpHasher.deriveFleetPrivacySeed(controlPlane.getHmacSecret());
+
         return ShieldConfig.builder()
                 .enabled(enabled)
                 .mode(mode)
                 .maxTrackedActors(maxTrackedActors)
                 .safeExcludedPaths(safePaths)
-                .privacySaltSeed(privacySaltSeed)
+                .privacySaltSeed(effectivePrivacySeed)
                 .honeypotEnabled(honeypot.isEnabled())
                 .honeypotBanSeconds(honeypot.getBanSeconds())
                 .honeypotHttpStatus(honeypot.getHttpStatus())

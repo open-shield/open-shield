@@ -587,4 +587,124 @@ describe("@openshield/nextjs", () => {
     expect(halted).toBe(true);
     expect(events.filter((e) => e.type === "AI_CANARY_LEAK_DETECTED").length).toBe(3);
   });
+
+  it("enforces Sentinel cross-pod Zero-PII actorHash quarantines, UTC midnight continuity, route throttles, and 1-Click Rollback", async () => {
+    let nowMs = Date.parse("2026-12-31T23:55:00Z");
+    const podA = createNextShield({ mode: "enforce", clock: () => nowMs, onEvent: () => {} });
+    const podB = createNextShield({ mode: "enforce", clock: () => nowMs, onEvent: () => {} });
+
+    const cpA = createControlPlaneManager({
+      engine: podA.engine,
+      endpointUrl: "https://openshield-cloud.vercel.app/api/v1/sync",
+      projectId: "medflow-prod",
+      syncSecret: "shared-fleet-hmac-secret",
+    });
+    const cpB = createControlPlaneManager({
+      engine: podB.engine,
+      endpointUrl: "https://openshield-cloud.vercel.app/api/v1/sync",
+      projectId: "medflow-prod",
+      syncSecret: "shared-fleet-hmac-secret",
+    });
+
+    // Attacker triggers /.env on Pod A -> emits deterministic fleet act_<16hex>
+    const attackerIp = "198.51.100.240";
+    expect(podA.engine.evaluateRequest("GET", "/.env", attackerIp).allowed).toBe(false);
+    const attackerHash = podA.snapshot().recentEvents[0]!.actorHash;
+    expect(attackerHash).toMatch(/^act_[0-9a-f]{16}$/);
+
+    // Sentinel pushes actorHash quarantine + surgical route rule + protected /health rule (ignored) to Pod B
+    const expiresEpoch = Math.floor((nowMs + 3_600_000) / 1000);
+    const applied = cpB.applyRemotePolicy({
+      policyVersion: 10,
+      recommendedSyncSeconds: 10,
+      mode: "enforce",
+      quarantinedActorHashes: [
+        {
+          actorHash: attackerHash,
+          banSeconds: 3600,
+          expiresAtEpochSeconds: expiresEpoch,
+          reason: "sentinel-multi-pod-bola",
+        },
+      ],
+      temporaryRouteRules: [
+        {
+          id: "srr_login",
+          method: "POST",
+          pathPrefix: "/api/auth/login",
+          maxRequests: 2,
+          windowSeconds: 60,
+          expiresAtEpochSeconds: expiresEpoch,
+          reason: "credential-stuffing-wave",
+        },
+        {
+          id: "srr_health_ignored",
+          method: "GET",
+          pathPrefix: "/health",
+          maxRequests: 2,
+          windowSeconds: 60,
+          expiresAtEpochSeconds: expiresEpoch,
+          reason: "must-ignore",
+        },
+      ],
+    });
+    expect(applied).toBe(true);
+    expect(cpB.effectiveSyncIntervalSeconds(30)).toBe(10);
+
+    // Pod B blocks attackerIp immediately without ever receiving raw IP
+    const blocked = podB.engine.evaluateRequest("GET", "/api/invoices/1", attackerIp);
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.reason).toBe("QUARANTINED");
+
+    // Cross 00:00 UTC midnight salt rollover -> quarantine stays active seamlessly!
+    nowMs = Date.parse("2027-01-01T00:05:00Z");
+    expect(podB.engine.evaluateRequest("GET", "/api/invoices/1", attackerIp).allowed).toBe(false);
+
+    // TRUSTED doctor on shared hospital NAT bypasses both quarantine and route throttle
+    for (let i = 0; i < 5; i++) {
+      const docRes = podB.engine.evaluatePostAuthQuota(
+        "POST",
+        "/api/auth/login",
+        attackerIp,
+        "doc-42",
+        "TRUSTED",
+        0,
+        "sfp_doc42",
+      );
+      expect(docRes.decision.allowed).toBe(true);
+    }
+
+    // Anonymous caller on /api/auth/login is throttled after 2 requests, while /health stays open
+    const otherIp = "203.0.113.77";
+    expect(podB.engine.evaluateRequest("POST", "/api/auth/login", otherIp).allowed).toBe(true);
+    expect(podB.engine.evaluateRequest("POST", "/api/auth/login", otherIp).allowed).toBe(true);
+    const throttled = podB.engine.evaluateRequest("POST", "/api/auth/login", otherIp);
+    expect(throttled.allowed).toBe(false);
+    expect(throttled.httpStatus).toBe(429);
+    expect(throttled.reason).toBe("SENTINEL_ROUTE_THROTTLE");
+
+    for (let i = 0; i < 10; i++) {
+      expect(podB.engine.evaluateRequest("GET", "/health", otherIp).allowed).toBe(true);
+    }
+
+    // OBSERVE mode dry-run simulation
+    podB.engine.setRuntimeMode("observe");
+    const dryRun = podB.engine.evaluateRequest("GET", "/api/invoices/1", attackerIp);
+    expect(dryRun.allowed).toBe(true);
+    expect(dryRun.wouldBlockInEnforce).toBe(true);
+    podB.engine.setRuntimeMode("enforce");
+
+    // 1-Click Rollback restores access immediately
+    expect(
+      cpB.applyRemotePolicy({
+        policyVersion: 11,
+        recommendedSyncSeconds: 30,
+        quarantinedActorHashes: [],
+        temporaryRouteRules: [],
+      }),
+    ).toBe(true);
+    expect(cpB.effectiveSyncIntervalSeconds(30)).toBe(30);
+    expect(podB.engine.evaluateRequest("GET", "/api/invoices/1", attackerIp).allowed).toBe(true);
+    expect(podB.engine.evaluateRequest("POST", "/api/auth/login", otherIp).allowed).toBe(true);
+    expect(cpA.appliedPolicyVersion()).toBe(0);
+  });
 });
