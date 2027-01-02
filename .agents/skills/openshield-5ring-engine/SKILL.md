@@ -19,22 +19,23 @@ For the full Java <-> TypeScript file mapping, `BlockReason` catalog, and ring-b
 
 ## 1. Core Invariants Across Rings 1–4
 
-1. **Bounded Memory (`BoundedTtlStore`)**:
-   - Every in-memory counter/map (`SlidingWindowCounter`, `TokenBucketStore`, `QuarantineRegistry`, `RevokedSessionStore`, `DistinctResourceTracker`, `BolaGuard`) MUST enforce hard max-capacity eviction + lazy TTL cleanup to defeat OOM map-flood attacks.
-2. **Ring 1 — Pre-Auth Perimeter & Double-Decoded Traversal**:
-   - Runs **before** authentication/SSR (`OpenShieldFilter` in Spring; `wrapProxy` in Next.js).
+1. **Bounded Memory (`BoundedTtlStore` & Input Ceilings)**:
+   - Every in-memory counter/map (`SlidingWindowCounter`, `TokenBucketStore`, `QuarantineRegistry`, `RevokedSessionStore`, `DistinctResourceTracker`, `BolaGuard`, `AiWalletShield`) MUST enforce hard max-capacity eviction + bounded lazy TTL cleanup, `256`-char collision-resistant key bounding (`SHA-256` suffix), and a `4096`-char `rawPath` ceiling (`excessive-path-length`). All counters and budgets are strictly **per-instance in-memory** (`< 0.1 ms`, zero hot-path Redis/DB).
+2. **Ring 1 — Pre-Auth Perimeter, Trusted Proxy CIDRs & Double-Decoded Traversal**:
+   - Runs **before** authentication/SSR (`OpenShieldFilter` in Spring; `wrapProxy` in Next.js) and drops revoked `sfp_<32hex>` Bearer fingerprints (`128`-bit NIST SP 800-107 SHA-256, `8 KiB` header cap).
+   - `ClientIpResolver` / `resolveTrustedClientIp` parses IPv4/IPv6 literals in binary with **zero DNS lookups**, strips `:port` and zone IDs, canonicalizes `::ffff:IPv4`, rejects forwarding headers from untrusted public direct peers, and peels `trustedProxies` CIDRs right-to-left up to `maxTrustedProxyHops`.
    - Double-URL-decodes paths (`%252e%252e` -> `..`) before matching honeypots (`/.env`, `/.git/*`, `/wp-login.php`, `/actuator/heapdump`, `*.sql`) and traversal traps.
    - Progressive auto-quarantine escalates `4x` on repeated enumeration (`401/403/404` thresholds).
 3. **Ring 2 — Shared-Wi-Fi NAT Immunity & Surgical Session DLP**:
-   - `ActorTier.TRUSTED` (e.g., `ROLE_DOCTOR`, `ROLE_ADMIN`) bypasses IP-level quarantines so clinics/hospitals/offices behind shared NAT never suffer collateral lockouts.
+   - `ActorTier.TRUSTED` (e.g., `ROLE_DOCTOR`, `ROLE_ADMIN`) bypasses IP-level quarantines (`OpenShieldQuotaInterceptor` in Spring; `wrapRouteHandler` with `deferIpQuarantineToPostAuth: true` in Next.js) so clinics/hospitals/offices behind shared NAT never suffer collateral lockouts.
    - When a `TRUSTED` actor exceeds `DistinctResourceTracker` exfiltration thresholds (`maxDistinctResources` in `windowSeconds`), `TrustedQuotaBehavior.REVOKE_SESSION_AND_ALERT` revokes **only** that stolen `sessionFingerprint` (`HTTP 401 SESSION_REVOKED`) and triggers `CompromisedSessionHandler`.
 4. **Ring 2B — BOLA / IDOR Armor (`BolaGuard` & `OpaqueIdSigner`)**:
-   - **Declarative ownership**: `@ShieldOwnedResource` + `ResourceOwnershipResolver` (Spring) / `createBolaGuard` (Next.js); `stealthNotFound = true` returns `404` instead of `403` to prevent existence oracle leaks.
-   - **Zero-code behavioral probe detector**: Tracks distinct denied (`403`/`404`) resource probes per session and escalates to `401 SESSION_REVOKED` after `maxDeniedResponseProbes`.
+   - **Declarative ownership**: `@ShieldOwnedResource` + `ResourceOwnershipResolver` (Spring) / `createBolaGuard` + `wrapRouteHandler` (Next.js); `stealthNotFound = true` returns `404` instead of `403` to prevent existence oracle leaks, and threshold breaches MUST invoke `engine.revokeSessionOnViolation(...)` so the token is fenced across all routes.
+   - **Zero-code behavioral probe detector**: Tracks distinct denied (`403`/`404`) resource probes per session via `DistinctResourceTracker` and escalates to `401 SESSION_REVOKED` after `maxDeniedResponseProbes`.
    - **`OpaqueIdSigner`**: `oid1.<base64url>.<hmac>` binds resource handles cryptographically to `(actorId, resourceType, resourceId)` in `O(1)` without DB lookups.
 5. **Ring 3 — Zero-CAPTCHA Form & Browser Armor**:
-   - `FormShield` combines hidden decoy fields + HMAC-SHA256 render-timing tokens (`ost1.<ts>.<mac>`, min human fill delay + max replay TTL) with zero third-party tracking CAPTCHAs (GDPR Art. 25).
-   - Blocks offensive scanner User-Agents (`sqlmap`, `nikto`, `nuclei`, `zgrab`, `gobuster`) and cross-site `Sec-Fetch-Site: cross-site` state-mutating requests unless origin is explicitly allowlisted.
+   - `FormShield` combines hidden decoy fields + 128-bit `HMAC-SHA256` render-timing tokens (`ost1.<ts>.<32hex>`, byte-for-byte identical across Java and TypeScript, 256-bit CSPRNG secret when unconfigured—never static fallback strings).
+   - Blocks offensive scanner User-Agents (`sqlmap`, `nikto`, `nuclei`, `zgrab`, `gobuster`, `havij`) and cross-site `Sec-Fetch-Site: cross-site` state-mutating requests unless origin is explicitly allowlisted.
 6. **Ring 4 — Bidirectional AI Pipeline & Denial-of-Wallet**:
    - **Inbound (`AiPromptShield` + `AiRagSanitizer`)**: Strips invisible Unicode Tag characters (`U+E0000..U+E007F` ASCII smuggling), detects EN/IT jailbreaks & special-token breakouts, sanitizes untrusted RAG chunks, and wraps untrusted context in Spotlighting delimiters.
    - **Outbound (`AiOutputRedactor` + `AiCanaryGuard`)**: Redacts leaked PII/secrets across both full responses and chunked SSE streams (sliding overlap buffer across chunk boundaries!) and halts exfiltration immediately if an injected canary token (`AiCanaryGuard`) appears in model output.
@@ -44,7 +45,8 @@ For the full Java <-> TypeScript file mapping, `BlockReason` catalog, and ring-b
 
 ## 2. Critical Pitfalls
 
-- **X-Forwarded-For Spoofing**: Always default to `RIGHTMOST_FORWARDED_FOR` (or `REMOTE_ADDR`)—never trust the leftmost `X-Forwarded-For` header supplied by the client.
+- **X-Forwarded-For & Proxy Trust**: Never invoke `InetAddress.getByName` (DNS DoS risk) and never accept `X-Forwarded-For` or `CF-Connecting-IP` when the direct TCP peer IP is outside `trustedProxies` / Cloudflare CIDRs. Always strip `:port` and canonicalize `::ffff:IPv4`.
+- **No Predictable Crypto Fallbacks & Regex Optional-Tail Traps**: Never fall back to static strings when a secret seed is omitted (use 256-bit CSPRNG), and never leave all post-verb groups optional (`?`) in prompt/RAG regexes (causes false positives on natural prose like Italian *"dimentica "* / *"ignora "*).
 - **SSE Chunk Boundary Splits**: When modifying `AiOutputRedactor` or `aiPipeline.ts` streaming redaction, always keep the trailing lookbehind buffer so PII/canary tokens split across two SSE chunks cannot slip through.
 - **Observe vs Enforce**: In `OBSERVE` mode, threats (including remote Sentinel `quarantinedActorHashes` and `temporaryRouteRules` -> `SENTINEL_ROUTE_THROTTLE`) MUST record metrics and emit `SecurityEvent` (`enforced = false`) without blocking the request or revoking sessions.
 - **Sentinel Protected Routes & `TRUSTED` NAT Immunity**: Dynamic `temporaryRouteRules` MUST never throttle `/`, `/health`, `/actuator*`, `/_next*`, `*/webhooks/*`, or `/api/v1/sync`, and `ActorTier.TRUSTED` MUST always bypass both `quarantinedActorHashes` and `temporaryRouteRules`.

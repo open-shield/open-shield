@@ -8,6 +8,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.util.HexFormat;
+import java.util.Locale;
 
 /**
  * Module 3 — Zero-CAPTCHA Public Form Anti-Spam Shield.
@@ -82,7 +83,7 @@ public final class FormShield {
         }
 
         String trimmed = timingToken.trim();
-        if (!trimmed.startsWith(TOKEN_PREFIX)) {
+        if (trimmed.length() > 128 || !trimmed.startsWith(TOKEN_PREFIX)) {
             return FormVerdict.reject(FormViolation.TIMING_TOKEN_MISSING_OR_INVALID, 0L);
         }
 
@@ -99,9 +100,9 @@ public final class FormShield {
             return FormVerdict.reject(FormViolation.TIMING_TOKEN_MISSING_OR_INVALID, 0L);
         }
 
-        String providedSig = rest.substring(dotIdx + 1);
+        String providedSig = rest.substring(dotIdx + 1).toLowerCase(Locale.ROOT);
         String expectedSig = computeSignatureHex(issuedAt);
-        if (!MessageDigest.isEqual(
+        if (providedSig.length() != 32 || !MessageDigest.isEqual(
                 providedSig.getBytes(StandardCharsets.UTF_8),
                 expectedSig.getBytes(StandardCharsets.UTF_8))) {
             return FormVerdict.reject(FormViolation.TIMING_TOKEN_MISSING_OR_INVALID, 0L);

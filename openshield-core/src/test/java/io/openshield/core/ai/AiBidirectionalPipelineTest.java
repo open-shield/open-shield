@@ -102,6 +102,15 @@ class AiBidirectionalPipelineTest {
         assertTrue(res.systemDirective().contains("<" + res.isolationTagName() + ">"));
         assertTrue(res.matchedRules().contains("rag-unicode-tag-smuggling"));
         assertTrue(res.matchedRules().contains("rag-data-exfiltration-imperative"));
+        assertTrue(res.matchedRules().contains("rag-it-instruction-override"));
+
+        // Clean Italian clinical text containing "dimentica" and "ignora" must NOT trigger false positives!
+        AiRagSanitizer.RagSanitizationResult cleanIt = sanitizer.sanitizeChunk(
+                "referto.txt",
+                "Il paziente dimentica spesso di assumere la terapia mattutina ma non ignora i consigli dietetici."
+        );
+        assertFalse(cleanIt.indirectInjectionDetected(), "Legitimate Italian clinical prose must not trigger RAG injection");
+        assertTrue(cleanIt.matchedRules().isEmpty());
     }
 
     @Test

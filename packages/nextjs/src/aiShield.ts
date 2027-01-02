@@ -1,3 +1,5 @@
+import { BoundedTtlStore } from "./engine.js";
+
 export type PromptThreatType =
   | "NONE"
   | "UNICODE_ASCII_SMUGGLING"
@@ -139,11 +141,23 @@ export interface AiWalletShieldOptions {
   readonly outputMicrosPerMillionTokens: number;
   readonly maxActorDailyMicros: number;
   readonly maxGlobalDailyMicros: number;
+  readonly maxTrackedActors?: number;
   readonly clock?: () => number;
 }
 
+const DAILY_ACTOR_TTL_MS = 90_000_000;
+const MAX_WALLET_ACTOR_ID_LEN = 256;
+
+function normalizeWalletActor(actorId: string | null | undefined): string {
+  const trimmed = actorId?.trim();
+  if (!trimmed) return "anonymous";
+  return trimmed.length <= MAX_WALLET_ACTOR_ID_LEN
+    ? trimmed
+    : trimmed.slice(0, MAX_WALLET_ACTOR_ID_LEN);
+}
+
 /**
- * Module 4B — AI Wallet & Denial-of-Wallet Circuit Breaker (micro-currency precision).
+ * Module 4B — AI Wallet & Denial-of-Wallet Circuit Breaker (micro-currency precision, bounded RAM).
  */
 export function createAiWalletShield(options: AiWalletShieldOptions) {
   const clock = options.clock ?? (() => Date.now());
@@ -151,17 +165,18 @@ export function createAiWalletShield(options: AiWalletShieldOptions) {
   const outRate = Math.max(1, options.outputMicrosPerMillionTokens);
   const maxActor = Math.max(1_000, options.maxActorDailyMicros);
   const maxGlobal = Math.max(maxActor, options.maxGlobalDailyMicros);
+  const actorDailySpend = new BoundedTtlStore<number>(
+    Math.max(256, options.maxTrackedActors ?? 50_000),
+  );
 
   let currentUtcDay = new Date(clock()).toISOString().slice(0, 10);
   let globalSpentMicros = 0;
-  const actorSpentMap = new Map<string, number>();
 
-  const rotateDay = () => {
-    const today = new Date(clock()).toISOString().slice(0, 10);
+  const rotateDay = (nowMs: number): string => {
+    const today = new Date(nowMs).toISOString().slice(0, 10);
     if (today !== currentUtcDay) {
       currentUtcDay = today;
       globalSpentMicros = 0;
-      actorSpentMap.clear();
     }
     return today;
   };
@@ -175,20 +190,31 @@ export function createAiWalletShield(options: AiWalletShieldOptions) {
   return {
     estimateMicros,
 
+    globalSpentTodayMicros(): number {
+      rotateDay(clock());
+      return globalSpentMicros;
+    },
+
+    maxGlobalDailyMicros(): number {
+      return maxGlobal;
+    },
+
     tryReserve(actorId: string, estimatedInputTokens: number, maxOutputTokens: number) {
-      rotateDay();
+      const nowMs = clock();
+      const today = rotateDay(nowMs);
+      const actorKey = `${today}:${normalizeWalletActor(actorId)}`;
+      const prevActor = actorDailySpend.get(actorKey, nowMs) ?? 0;
       const costMicros = estimateMicros(estimatedInputTokens, maxOutputTokens);
+
       if (globalSpentMicros + costMicros > maxGlobal) {
         return {
           allowed: false as const,
           rejectReason: "GLOBAL_DAILY_KILL_SWITCH_TRIPPED" as const,
           reservedMicros: 0,
-          actorSpentTodayMicros: actorSpentMap.get(actorId) ?? 0,
+          actorSpentTodayMicros: prevActor,
           globalSpentTodayMicros: globalSpentMicros,
         };
       }
-      const key = actorId?.trim() || "anonymous";
-      const prevActor = actorSpentMap.get(key) ?? 0;
       if (prevActor + costMicros > maxActor) {
         return {
           allowed: false as const,
@@ -199,12 +225,13 @@ export function createAiWalletShield(options: AiWalletShieldOptions) {
         };
       }
       globalSpentMicros += costMicros;
-      actorSpentMap.set(key, prevActor + costMicros);
+      const nextActor = prevActor + costMicros;
+      actorDailySpend.set(actorKey, nextActor, nowMs + DAILY_ACTOR_TTL_MS, nowMs);
       return {
         allowed: true as const,
         rejectReason: "NONE" as const,
         reservedMicros: costMicros,
-        actorSpentTodayMicros: prevActor + costMicros,
+        actorSpentTodayMicros: nextActor,
         globalSpentTodayMicros: globalSpentMicros,
       };
     },
@@ -216,12 +243,17 @@ export function createAiWalletShield(options: AiWalletShieldOptions) {
       actualOutputTokens: number,
     ): void {
       if (reservedMicros <= 0) return;
-      rotateDay();
+      const nowMs = clock();
+      const today = rotateDay(nowMs);
       const actual = estimateMicros(actualInputTokens, actualOutputTokens);
       const delta = actual - reservedMicros;
+      if (delta === 0) return;
       globalSpentMicros = Math.max(0, globalSpentMicros + delta);
-      const key = actorId?.trim() || "anonymous";
-      actorSpentMap.set(key, Math.max(0, (actorSpentMap.get(key) ?? 0) + delta));
+      const actorKey = `${today}:${normalizeWalletActor(actorId)}`;
+      const prev = actorDailySpend.get(actorKey, nowMs);
+      if (prev !== undefined) {
+        actorDailySpend.set(actorKey, Math.max(0, prev + delta), nowMs + DAILY_ACTOR_TTL_MS, nowMs);
+      }
     },
   };
 }

@@ -29,7 +29,7 @@ Plug-and-play, zero-dependency runtime application security shield for **Next.js
 npm install @open-shield/nextjs
 
 # Or directly from a signed GitHub Release tarball
-npm install https://github.com/open-shield/open-shield/releases/download/v1.0.1/openshield-nextjs-1.0.1.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v1.1.0/openshield-nextjs-1.1.0.tgz
 ```
 
 ### Protect Your Next.js Proxy
@@ -44,6 +44,9 @@ import { NextResponse, type NextRequest } from "next/server";
 
 export const shield = createNextShield({
   mode: process.env.OPENSHIELD_MODE === "observe" ? "observe" : "enforce",
+  ipStrategy: "rightmost_forwarded_for",
+  maxTrustedProxyHops: 2,
+  deferIpQuarantineToPostAuth: true, // Pair with wrapRouteHandler for Shared-Wi-Fi NAT Immunity
   preAuthBurst: { maxRequests: 200, windowSeconds: 10 },
   autoQuarantine: { maxErrors: 30, windowSeconds: 30, baseBanSeconds: 900 },
   browser: { blockOffensiveScanners: true },
@@ -65,6 +68,12 @@ export const controlPlane = createControlPlaneManager({ engine: shield.engine })
 export const proxy = shield.wrapProxy(async (request: NextRequest) => {
   return NextResponse.next();
 });
+
+// Post-Auth Route Handler (app/api/records/[id]/route.ts):
+// export const GET = shield.wrapRouteHandler(
+//   { resolveActor: async (req) => verifyServerSession(req) },
+//   async (req, ctx) => Response.json({ ok: true }),
+// );
 ```
 
 ## License

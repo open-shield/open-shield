@@ -43,7 +43,7 @@ import java.util.UUID;
  */
 public final class ControlPlaneManager {
 
-    public static final String SDK_VERSION = "1.0.1";
+    public static final String SDK_VERSION = "1.1.0";
     private static final String RUNTIME_DESCRIPTOR = detectJavaRuntimeDescriptor();
 
     private final ShieldEngine engine;

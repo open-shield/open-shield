@@ -154,4 +154,30 @@ class OpenShieldSpringIntegrationTest {
                     }
                 });
     }
+
+    @Test
+    void enforcesProxyTrustCidrPeelingPortStrippingAndRejectsDirectUntrustedXffSpoofing() {
+        contextRunner
+                .withPropertyValues(
+                        "openshield.ip-strategy=rightmost_forwarded_for",
+                        "openshield.trusted-proxies[0]=10.0.0.0/8",
+                        "openshield.trusted-proxies[1]=127.0.0.0/8",
+                        "openshield.max-trusted-proxy-hops=2"
+                )
+                .run(context -> {
+                    TrustedClientIpResolver resolver = context.getBean(TrustedClientIpResolver.class);
+
+                    // 1. Direct untrusted public peer forging X-Forwarded-For -> XFF ignored!
+                    MockHttpServletRequest directSpoof = new MockHttpServletRequest("GET", "/api/v1/public");
+                    directSpoof.setRemoteAddr("198.51.100.200");
+                    directSpoof.addHeader("X-Forwarded-For", "1.1.1.1, 8.8.8.8");
+                    assertEquals("198.51.100.200", resolver.resolve(directSpoof));
+
+                    // 2. Multi-proxy chain (Client 203.0.113.42:54321 -> Edge LB -> K8s Ingress 10.244.0.9 -> Tomcat 10.244.0.10)
+                    MockHttpServletRequest k8sReq = new MockHttpServletRequest("GET", "/api/v1/public");
+                    k8sReq.setRemoteAddr("10.244.0.10");
+                    k8sReq.addHeader("X-Forwarded-For", "1.1.1.1, 203.0.113.42:54321, 10.244.0.9");
+                    assertEquals("203.0.113.42", resolver.resolve(k8sReq));
+                });
+    }
 }

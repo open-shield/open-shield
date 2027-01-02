@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  HEADER_RATELIMIT_LIMIT,
+  HEADER_RATELIMIT_REMAINING,
   HEADER_SHIELD_OBSERVED,
   buildHardenedSecurityHeaders,
   computeControlPlaneHmac,
@@ -18,6 +20,7 @@ import {
   fingerprintToken,
   isDisallowedCrossSiteMutation,
   isOffensiveScannerUserAgent,
+  resolveTrustedClientIp,
 } from "./index.js";
 import type { CompromisedSessionEvent, SecurityEvent } from "./types.js";
 
@@ -485,6 +488,13 @@ describe("@openshield/nextjs", () => {
     expect(escalated.allowed).toBe(false);
     expect(escalated.httpStatus).toBe(401);
     expect(escalated.reason).toBe("SESSION_REVOKED");
+
+    // P0-1 regression proof: session "sfp_a1" is now truly fenced in ShieldEngine across ALL routes!
+    expect(shield.engine.evaluateRequest("GET", "/dashboard", "198.51.100.1", false, "sfp_a1").allowed).toBe(false);
+    expect(
+      shield.engine.evaluatePostAuthQuota("GET", "/api/invoices/inv-1", "198.51.100.1", "user-alice", "STANDARD", 0, "sfp_a1")
+        .decision.reason,
+    ).toBe("SESSION_REVOKED");
   });
 
   it("redacts PII & secrets with mathematical validators (CF, P.IVA, IBAN, Luhn) and SSE sliding window", () => {
@@ -706,5 +716,185 @@ describe("@openshield/nextjs", () => {
     expect(podB.engine.evaluateRequest("GET", "/api/invoices/1", attackerIp).allowed).toBe(true);
     expect(podB.engine.evaluateRequest("POST", "/api/auth/login", otherIp).allowed).toBe(true);
     expect(cpA.appliedPolicyVersion()).toBe(0);
+  });
+
+  it("enforces P0/P1 hardening: cross-SDK HMAC/fingerprint vectors, proxy CIDR peeling, RAG IT accuracy, Control Plane guards, and wrapRouteHandler", async () => {
+    // 1. 128-bit NIST SP 800-107 session fingerprint & 8 KiB DoS bound
+    const fp = fingerprintToken("eyJhbGciOiJIUzI1NiJ9.doctor-session-42");
+    expect(fp).toMatch(/^sfp_[0-9a-f]{32}$/);
+    expect(fingerprintToken("x".repeat(8193))).toBeNull();
+
+    // 2. FormShield 128-bit HMAC-SHA256 token format & CSPRNG ephemeral secret isolation (no static fallback!)
+    let now = 1_700_000_000_000;
+    const fsFixed = createFormShield({ secretSeed: "cross-sdk-form-secret-2027", clock: () => now });
+    const canonicalTok = fsFixed.issueTimestampToken();
+    expect(canonicalTok).toMatch(/^ost1\.1700000000000\.[0-9a-f]{32}$/);
+
+    const fsEphA = createFormShield({ secretSeed: "", clock: () => now });
+    const fsEphB = createFormShield({ clock: () => now });
+    const ephTok = fsEphA.issueTimestampToken();
+    now += 2_000;
+    expect(fsEphA.verifySubmission("", ephTok).humanLikely).toBe(true);
+    expect(fsEphB.verifySubmission("", ephTok).violation).toBe("TIMING_TOKEN_MISSING_OR_INVALID");
+    expect(isOffensiveScannerUserAgent("Havij/1.17")).toBe(true);
+
+    // 3. RAG Italian clinical text must NOT false-positive on "dimentica" / "ignora"
+    const rag = createAiRagSanitizer();
+    const cleanIt = rag.sanitizeChunk(
+      "referto.txt",
+      "Il paziente dimentica spesso di assumere la terapia mattutina ma non ignora i consigli dietetici.",
+    );
+    expect(cleanIt.indirectInjectionDetected).toBe(false);
+    expect(cleanIt.matchedRules).toHaveLength(0);
+
+    // 4. Trusted proxy CIDR peeling, port stripping, IPv4-mapped IPv6, and direct spoofing rejection
+    expect(
+      resolveTrustedClientIp(
+        new Headers({ "x-forwarded-for": "1.1.1.1, 8.8.8.8" }),
+        "rightmost_forwarded_for",
+        "198.51.100.77",
+      ),
+    ).toBe("198.51.100.77");
+    expect(
+      resolveTrustedClientIp(
+        new Headers({ "x-forwarded-for": "1.1.1.1, 203.0.113.42:54321, 10.244.0.5" }),
+        "rightmost_forwarded_for",
+        "127.0.0.1",
+      ),
+    ).toBe("203.0.113.42");
+    expect(resolveTrustedClientIp(new Headers(), "direct", "::ffff:203.0.113.42")).toBe("203.0.113.42");
+    expect(
+      resolveTrustedClientIp(new Headers({ "x-forwarded-for": "[2001:db8::1]:8443" }), "rightmost_forwarded_for", "10.0.0.1"),
+    ).toBe("2001:db8::1");
+    expect(
+      resolveTrustedClientIp(new Headers({ "cf-connecting-ip": "1.2.3.4" }), "cloudflare", "198.51.100.77"),
+    ).toBe("198.51.100.77");
+    expect(
+      resolveTrustedClientIp(new Headers({ "cf-connecting-ip": "203.0.113.88" }), "cloudflare", "104.16.10.5"),
+    ).toBe("203.0.113.88");
+
+    // 5. Control Plane rejects unsigned or cleartext remote HTTP sync, and penalizes posture score on ASPM gaps
+    await expect(computeControlPlaneHmac("  ", 1700000000, "{}")).rejects.toThrow();
+    const shieldForCp = createNextShield({ onEvent: () => {} });
+    const cpUnsigned = createControlPlaneManager({
+      engine: shieldForCp.engine,
+      endpointUrl: "https://cloud.openshield.io/api/v1/sync",
+      syncSecret: "",
+    });
+    expect(cpUnsigned.isConfigured()).toBe(false);
+    expect((await cpUnsigned.syncWithCloud()).configured).toBe(false);
+
+    const cpCleartext = createControlPlaneManager({
+      engine: shieldForCp.engine,
+      endpointUrl: "http://cloud.openshield.io/api/v1/sync",
+      syncSecret: "sec-123",
+    });
+    expect(cpCleartext.isConfigured()).toBe(false);
+
+    const wallet = createAiWalletShield({
+      inputMicrosPerMillionTokens: 1_000_000,
+      outputMicrosPerMillionTokens: 2_000_000,
+      maxActorDailyMicros: 5_000,
+      maxGlobalDailyMicros: 15_000_000,
+      maxTrackedActors: 256,
+    });
+    for (let i = 0; i < 600; i++) {
+      wallet.tryReserve(`user-${i}-${"x".repeat(400)}`, 10, 10);
+    }
+    const cpWithGaps = createControlPlaneManager({
+      engine: shieldForCp.engine,
+      walletShield: wallet,
+      endpointUrl: "http://localhost:3000/api/v1/sync",
+      syncSecret: "sec-123",
+    });
+    expect(cpWithGaps.isConfigured()).toBe(true);
+    cpWithGaps.registerAttackSurface({
+      endpoints: [{ method: "GET", pathPattern: "/api/patients/[id]" }],
+      bolaEnabled: false,
+      blockCrossSiteMutations: false,
+    });
+    expect(cpWithGaps.evaluatePosture().score).toBeLessThan(100);
+    const hb = cpWithGaps.buildHeartbeatPayload();
+    expect(hb.posture.aiGlobalDailyLimitMicros).toBe(15_000_000);
+    expect(hb.gapFindings?.some((g) => g.id === "bola-detector-disabled")).toBe(true);
+
+    // 6. Oversized path (> 4096 chars) blocked immediately
+    const overlong = shieldForCp.engine.evaluateRequest("GET", `/${"a".repeat(5000)}`, "198.51.100.9");
+    expect(overlong.allowed).toBe(false);
+    expect(overlong.reason).toBe("PATH_TRAVERSAL");
+
+    // 7. End-to-end Next.js wrapProxy + wrapRouteHandler: Shared-Wi-Fi NAT Immunity + Pre-Auth BOLA revocation
+    const compromisedAlerts: CompromisedSessionEvent[] = [];
+    const fullShield = createNextShield({
+      deferIpQuarantineToPostAuth: true,
+      onEvent: () => {},
+      onSessionCompromised: (a) => compromisedAlerts.push(a),
+    });
+    const bolaGuard = createBolaGuard({
+      engine: fullShield.engine,
+      isOwner: (actorId, _type, resId) => resId === `rec-${actorId}`,
+      maxUnauthorizedProbes: 2,
+    });
+
+    const routeHandler = fullShield.wrapRouteHandler<{ id: string }>(
+      {
+        resolveActor: (req) => {
+          const auth = req.headers.get("authorization");
+          if (auth === "Bearer valid-doctor-jwt-token-12345") {
+            return { actorId: "doc-1", tier: "TRUSTED" };
+          }
+          if (auth === "Bearer valid-patient-jwt-token-67890") {
+            return { actorId: "pat-1", tier: "STANDARD" };
+          }
+          return { actorId: null, tier: "ANONYMOUS" };
+        },
+        bola: {
+          guard: bolaGuard,
+          resourceType: "record",
+          resolveResourceId: (_req, ctx) => ctx.id,
+          allowTrustedBypass: true,
+          stealthNotFound: true,
+        },
+      },
+      async (_req, ctx) => new Response(`record:${ctx.id}`, { status: 200 }),
+    );
+
+    const proxy = fullShield.wrapProxy(async (req) => {
+      const id = new URL(req.url).pathname.split("/").pop() || "";
+      return routeHandler(req, { id });
+    });
+
+    // Scanner on hospital Wi-Fi 203.0.113.10 hits /.env -> IP quarantined
+    expect(
+      (await proxy(new Request("https://app.example.com/.env", { headers: { "x-forwarded-for": "203.0.113.10" } })))
+        .status,
+    ).toBe(403);
+
+    // Unauthenticated attacker sending fake Bearer token on same IP does NOT bypass quarantine!
+    const fakeBearerRes = await proxy(
+      new Request("https://app.example.com/api/records/rec-1", {
+        headers: { "x-forwarded-for": "203.0.113.10", authorization: "Bearer forged-unverified-jwt-0000" },
+      }),
+    );
+    expect(fakeBearerRes.status).toBe(403);
+
+    // Real TRUSTED doctor on the exact same quarantined hospital Wi-Fi passes seamlessly!
+    const doctorRes = await proxy(
+      new Request("https://app.example.com/api/records/rec-any", {
+        headers: { "x-forwarded-for": "203.0.113.10", authorization: "Bearer valid-doctor-jwt-token-12345" },
+      }),
+    );
+    expect(doctorRes.status).toBe(200);
+    expect(doctorRes.headers.get(HEADER_RATELIMIT_LIMIT)).toBeTruthy();
+    expect(doctorRes.headers.get(HEADER_RATELIMIT_REMAINING)).toBeTruthy();
+
+    // Patient on clean IP probes 2 unauthorized records -> stealth 404 then 401 SESSION_REVOKED
+    const patHeaders = { "x-forwarded-for": "198.51.100.55", authorization: "Bearer valid-patient-jwt-token-67890" };
+    expect((await proxy(new Request("https://app.example.com/api/records/rec-other-1", { headers: patHeaders }))).status).toBe(404);
+    expect((await proxy(new Request("https://app.example.com/api/records/rec-other-2", { headers: patHeaders }))).status).toBe(401);
+    expect(compromisedAlerts).toHaveLength(1);
+
+    // Stolen patient JWT is now dropped at Stage 1 wrapProxy (even on their own record!)
+    expect((await proxy(new Request("https://app.example.com/api/records/rec-pat-1", { headers: patHeaders }))).status).toBe(401);
   });
 });

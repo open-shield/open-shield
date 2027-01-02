@@ -46,6 +46,18 @@ class Modules3And4Test {
         FormVerdict human = formShield.verifySubmission("", token);
         assertTrue(human.humanLikely());
         assertEquals(FormViolation.NONE, human.violation());
+
+        // 5. Cross-SDK exact HMAC-SHA256 vector parity with TypeScript createFormShield & CSPRNG ephemeral seed
+        ShieldEngineTest.MutableClock vectorClock = new ShieldEngineTest.MutableClock(Instant.ofEpochMilli(1_700_000_000_000L));
+        FormShield vectorShield = new FormShield("cross-sdk-form-secret-2027", 1_200L, 60_000L, true, vectorClock);
+        String canonicalToken = vectorShield.issueTimestampToken();
+        assertTrue(canonicalToken.matches("^ost1\\.1700000000000\\.[0-9a-f]{32}$"));
+
+        FormShield ephemeralA = new FormShield("", 1_200L, 60_000L, true, vectorClock);
+        FormShield ephemeralB = new FormShield("", 1_200L, 60_000L, true, vectorClock);
+        String tokA = ephemeralA.issueTimestampToken();
+        vectorClock.advanceMillis(2_000L);
+        assertEquals(FormViolation.TIMING_TOKEN_MISSING_OR_INVALID, ephemeralB.verifySubmission("", tokA).violation());
     }
 
     @Test

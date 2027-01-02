@@ -1,4 +1,4 @@
-# OpenShield Architecture & Cross-Repo Contracts (`v0.9.0`)
+# OpenShield Architecture & Cross-Repo Contracts (`v1.1.0`)
 
 Living technical reference for the **OpenShield** Open-Core Data Plane (`open-shield`) and its bidirectional runtime interface with the **OpenShield Cloud** Commercial Control Plane (`../openshield-cloud`).
 
@@ -11,8 +11,8 @@ Living technical reference for the **OpenShield** Open-Core Data Plane (`open-sh
 │ Customer Application Boundary (< 0.1 ms In-Process Hot Path, Zero DB/Net) │
 │                                                                            │
 │  Spring Boot 3/4 (io.openshield)         Next.js 15/16 (@open-shield/nextjs)│
-│  ├── OpenShieldFilter (Ring 1 & 3)       ├── wrapProxy() (Ring 1, 2 & 3)   │
-│  ├── OpenShieldQuotaInterceptor (2/2B)   ├── createBolaGuard / OpaqueIds   │
+│  ├── OpenShieldFilter (Ring 1 & 3)       ├── wrapProxy() (Ring 1 & 3)       │
+│  ├── OpenShieldQuotaInterceptor (2/2B)   ├── wrapRouteHandler / BolaGuard   │
 │  ├── AiBidirectionalPipeline (Ring 4)    ├── createAiBidirectionalPipeline │
 │  └── ControlPlaneManager + ASPM (5/5B)   └── createControlPlaneManager     │
 └──────────────────────────┬─────────────────────────────────┬───────────────┘
@@ -30,7 +30,7 @@ Living technical reference for the **OpenShield** Open-Core Data Plane (`open-sh
 
 ---
 
-## 2. Defense Rings Summary (`v0.9.0`)
+## 2. Defense Rings Summary (`v1.1.0`)
 
 | Ring | Module | Core Primitives | Guarantees |
 | :--- | :--- | :--- | :--- |
@@ -50,3 +50,4 @@ Living technical reference for the **OpenShield** Open-Core Data Plane (`open-sh
 2. **Idempotent Monotonic Policy Sync**: `RemoteFleetPolicy.policyVersion` is strictly monotonic per tenant project. SDK instances only apply `desiredPolicy` when `policyVersion > appliedPolicyVersion`.
 3. **ASPM Exact-Segment Rule**: `AttackSurfaceAdvisor` matches sensitive entities (`patient(s)`, `invoice(s)`, `file(s)`, `document(s)`, `record(s)`, etc.) by exact path segment and skips internal/webhook/sync prefixes (`/error`, `/actuator`, `/webhooks/`, `/api/sync/`).
 4. **Fleet-Consistent Zero-PII Seed & Surgical Guardrails (`v0.9.0`)**: When `controlPlane.hmacSecret` is configured and no custom `privacySaltSeed` is supplied, all instances derive `SHA-256("openshield-fleet-privacy-v1:" + hmacSecret)` (`32` hex chars) so `act_<16hex>` correlates across pods without sharing raw IPs. `ShieldEngine` hard-protects `/`, `/health`, `/actuator*`, `/_next*`, `*/webhooks/*`, and `/api/v1/sync` from dynamic route throttles and preserves `ActorTier.TRUSTED` NAT immunity.
+5. **Cryptographic Sync Guards, 128-Bit Tokens & Per-Instance Isolation (`v1.1.0`)**: Remote Control Plane sync requires an explicit non-blank `hmacSecret`/`syncSecret` (no predictable fallback secrets) and `https://` transport (cleartext `http://` is restricted to `localhost`/`127.0.0.1`/`[::1]` unless `allowInsecureHttp` is explicitly set). Session token fingerprints (`sfp_<32hex>`) and `FormShield` timing MACs (`ost1.<ts>.<32hex>`) are 128-bit byte-for-byte identical across Java and TypeScript. Rate limits, quarantines, and `AiWalletShield` daily budgets execute in bounded per-instance RAM (`BoundedTtlStore`, `256`-char key cap, `4096`-char path cap) with zero blocking network/DB calls on the hot path.

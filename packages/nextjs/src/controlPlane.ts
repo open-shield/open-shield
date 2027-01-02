@@ -7,7 +7,7 @@ import {
 } from "./formShield.js";
 import type { BlockReason, SecurityEvent, ShieldMode } from "./types.js";
 
-export const OPENSHIELD_SDK_VERSION = "1.0.1";
+export const OPENSHIELD_SDK_VERSION = "1.1.0";
 
 function detectNextRuntimeDescriptor(): string {
   const details: string[] = [];
@@ -221,6 +221,9 @@ export interface ShieldPostureReport {
   readonly activeMode: ShieldMode;
   readonly underAttackLockdown: boolean;
   readonly allowlistedIpCount: number;
+  readonly aiGlobalSpentTodayMicros: number;
+  readonly aiGlobalDailyLimitMicros: number;
+  readonly cloudSyncConfigured: boolean;
   readonly evaluatedAt: string;
   readonly rings: readonly DefenseRingStatus[];
   readonly recommendations: readonly string[];
@@ -293,6 +296,8 @@ export interface CloudHeartbeatPayload {
     readonly activeMode: ShieldMode;
     readonly underAttackLockdown: boolean;
     readonly allowlistedIpCount: number;
+    readonly aiGlobalSpentTodayMicros: number;
+    readonly aiGlobalDailyLimitMicros: number;
   };
   readonly metrics: {
     readonly totalRequestsEvaluated: number;
@@ -340,16 +345,34 @@ function randomInstanceId(): string {
   return `inst_${hex}`;
 }
 
+function isAllowedSyncUrl(endpointUrl: string, allowInsecureHttp: boolean): boolean {
+  if (!endpointUrl) return false;
+  if (endpointUrl.startsWith("https://")) return true;
+  if (!endpointUrl.startsWith("http://")) return false;
+  if (allowInsecureHttp) return true;
+  try {
+    const parsed = new URL(endpointUrl);
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Computes the canonical 64-hex Web Crypto HMAC-SHA256 signature (`sha256=<hex>`)
  * byte-for-byte compatible with Java's `ControlPlaneSyncClient.computeHmacSignature`.
+ * Throws if `secret` is blank (zero predictable fallback secrets).
  */
 export async function computeControlPlaneHmac(
   secret: string,
   epochSeconds: number,
   jsonBody: string,
 ): Promise<string> {
-  const effectiveSecret = secret.trim() || "openshield-unsigned-local";
+  const effectiveSecret = secret?.trim() ?? "";
+  if (!effectiveSecret) {
+    throw new Error("Control Plane HMAC secret must be explicitly configured before signing");
+  }
   const encoder = new TextEncoder();
   const key = await globalThis.crypto.subtle.importKey(
     "raw",
@@ -375,12 +398,17 @@ export async function computeControlPlaneHmac(
  */
 export function createControlPlaneManager(options: {
   readonly engine: ShieldEngine;
+  readonly walletShield?: {
+    readonly globalSpentTodayMicros: () => number;
+    readonly maxGlobalDailyMicros: () => number;
+  };
   readonly offensiveScannerTrapEnabled?: boolean;
   readonly aiShieldEnabled?: boolean;
   readonly endpointUrl?: string;
   readonly projectId?: string;
   readonly apiKey?: string;
   readonly syncSecret?: string;
+  readonly allowInsecureHttp?: boolean;
   readonly instanceId?: string;
   readonly autoSync?: {
     readonly enabled?: boolean;
@@ -389,14 +417,15 @@ export function createControlPlaneManager(options: {
     readonly fetchImpl?: typeof fetch;
   };
 }) {
-  const { engine } = options;
+  const { engine, walletShield } = options;
   const scannerEnabled = options.offensiveScannerTrapEnabled ?? true;
-  const aiEnabled = options.aiShieldEnabled ?? true;
+  const aiEnabled = options.aiShieldEnabled ?? (walletShield !== undefined ? true : true);
   const endpointUrl = options.endpointUrl?.trim() ?? "";
   const projectId = options.projectId?.trim() || "default-project";
   const apiKey = options.apiKey?.trim() ?? "";
-  const hasExplicitSecret = Boolean(options.syncSecret?.trim());
-  const syncSecret = options.syncSecret?.trim() || "openshield-unsigned-local";
+  const syncSecret = options.syncSecret?.trim() ?? "";
+  const hasExplicitSecret = syncSecret.length > 0;
+  const allowInsecureHttp = options.allowInsecureHttp ?? false;
   const instanceId = options.instanceId?.trim() || randomInstanceId();
   let appliedPolicyVersion = 0;
   let recommendedSyncSeconds = 0;
@@ -404,67 +433,146 @@ export function createControlPlaneManager(options: {
   let lastSyncCompletedAtMs = 0;
   let fastFlushTimer: ReturnType<typeof setTimeout> | null = null;
   let periodicTimer: ReturnType<typeof setTimeout> | null = null;
+  let discoveredEndpoints: readonly DiscoveredEndpoint[] = [];
+  let attackSurfaceRegistered = false;
+  let bolaEnabled = true;
+  let blockCrossSiteMutations = false;
+
+  const isSyncConfigured = (): boolean =>
+    hasExplicitSecret && isAllowedSyncUrl(endpointUrl, allowInsecureHttp);
+
+  if (endpointUrl && !isSyncConfigured()) {
+    console.warn(
+      "[OpenShield:ControlPlane] Remote sync disabled: requires non-empty syncSecret and https:// endpoint (or localhost / allowInsecureHttp).",
+    );
+  }
 
   if (hasExplicitSecret) {
     engine.adoptFleetPrivacySeedIfUnconfigured(deriveFleetPrivacySeed(syncSecret));
   }
 
+  function registerAttackSurface(params: {
+    readonly endpoints: readonly DiscoveredEndpoint[];
+    readonly bolaEnabled?: boolean;
+    readonly blockCrossSiteMutations?: boolean;
+  }): void {
+    discoveredEndpoints = [...(params.endpoints ?? [])];
+    bolaEnabled = params.bolaEnabled ?? true;
+    blockCrossSiteMutations = params.blockCrossSiteMutations ?? false;
+    attackSurfaceRegistered = true;
+  }
+
+  function evaluateGapFindings(): readonly SecurityGapFinding[] {
+    if (!attackSurfaceRegistered) return [];
+    const cfg = engine.ringConfigStatus();
+    const aiLimit = walletShield ? walletShield.maxGlobalDailyMicros() : 0;
+    return analyzeAttackSurface({
+      activeMode: engine.currentMode(),
+      bolaEnabled,
+      blockCrossSiteMutations,
+      aiGlobalDailyLimitMicros: aiLimit,
+      dlpPatterns: cfg.dlpPatterns,
+      quotaPrefixes: cfg.quotaPrefixes,
+      endpoints: discoveredEndpoints,
+    });
+  }
+
   function evaluatePosture(): ShieldPostureReport {
     const snap = engine.snapshot();
+    const cfg = engine.ringConfigStatus();
     const enforce = snap.mode === "enforce";
     const lockdown = engine.isUnderAttackLockdown();
     let score = 0;
     const recommendations: string[] = [];
 
-    if (snap.enabled) score += 20; // Ring 1
-    if (snap.enabled) score += 25; // Ring 2
-    if (snap.enabled && scannerEnabled) score += 20; // Ring 3
-    if (snap.enabled && aiEnabled) score += 20; // Ring 4
-    if (snap.enabled) score += enforce ? 15 : 7; // Ring 5
+    const ring1Active = cfg.enabled && cfg.honeypotEnabled && cfg.preAuthBurstEnabled;
+    if (ring1Active) {
+      score += 20;
+    } else {
+      recommendations.push("Enable Honeypot traps and Pre-Auth Sliding-Window Burst protection.");
+    }
 
+    const ring2Active = cfg.enabled && cfg.costQuotasEnabled && cfg.exfiltrationEnabled;
+    if (ring2Active) {
+      score += 25;
+    } else {
+      recommendations.push("Enable Token-Bucket cost quotas and Distinct-Resource Anti-Exfiltration (DLP).");
+    }
+
+    const ring3Active = cfg.enabled && scannerEnabled;
+    if (ring3Active) {
+      score += 20;
+    } else {
+      recommendations.push("Enable Offensive Vulnerability Scanner User-Agent interception.");
+    }
+
+    const ring4Active = cfg.enabled && aiEnabled;
+    if (ring4Active) {
+      score += 20;
+    } else {
+      recommendations.push("Configure AiWalletShield daily spend circuit-breakers for LLM endpoints.");
+    }
+
+    const ring5Active = cfg.enabled;
+    if (ring5Active) {
+      score += enforce ? 15 : 7;
+    }
     if (!enforce) {
       recommendations.push(
         "Shield is currently in observe mode. Switch to enforce once baseline traffic is verified to reach 100/100 (A+).",
       );
     }
 
+    const gaps = evaluateGapFindings();
+    let gapPenalty = 0;
+    for (const g of gaps) {
+      if (g.severity === "HIGH") {
+        gapPenalty += 5;
+        recommendations.push(`[${g.category}] ${g.title} (${g.affectedRoute})`);
+      } else if (g.severity === "MEDIUM") {
+        gapPenalty += 2;
+        recommendations.push(`[${g.category}] ${g.title} (${g.affectedRoute})`);
+      }
+    }
+    score = Math.max(0, score - Math.min(30, gapPenalty));
+
     const rings: DefenseRingStatus[] = [
       {
         id: "ring-1",
         title: "Ring 1 — Perimeter Deception, Traversal & Burst Guard",
-        active: snap.enabled,
-        statusLabel: enforce ? "ENFORCING" : "OBSERVING",
+        active: ring1Active,
+        statusLabel: ring1Active ? (enforce ? "ENFORCING" : "OBSERVING") : "DISABLED",
         owaspMapping: "OWASP API4:2023 / API8:2023",
         gdprMapping: "GDPR Art. 32(1)(b) Resilience",
       },
       {
         id: "ring-2",
         title: "Ring 2 — Token-Bucket Quotas, Shared-Wi-Fi Immunity & Stolen-Session DLP",
-        active: snap.enabled,
-        statusLabel: enforce ? "ENFORCING" : "OBSERVING",
+        active: ring2Active,
+        statusLabel: ring2Active ? (enforce ? "ENFORCING" : "OBSERVING") : "DISABLED",
         owaspMapping: "OWASP API1:2023 BOLA / API6:2023",
         gdprMapping: "GDPR Art. 32(1)(d) Exfiltration Containment",
       },
       {
         id: "ring-3",
         title: "Ring 3 — Zero-CAPTCHA Form, Sec-Fetch-Site CSRF & Scanner Armor",
-        active: snap.enabled && scannerEnabled,
-        statusLabel: lockdown ? "LOCKDOWN_STRICT" : "ACTIVE",
+        active: ring3Active,
+        statusLabel: lockdown ? "LOCKDOWN_STRICT" : ring3Active ? "ACTIVE" : "DISABLED",
         owaspMapping: "OWASP OAT-014 / CSRF",
         gdprMapping: "GDPR Art. 25 Privacy-Preserving Bot Defense",
       },
       {
         id: "ring-4",
         title: "Ring 4 — AI Prompt-Injection, Unicode Smuggling & Wallet Kill-Switch",
-        active: snap.enabled && aiEnabled,
-        statusLabel: aiEnabled ? "ACTIVE" : "PARTIAL",
+        active: ring4Active,
+        statusLabel: ring4Active ? "ACTIVE" : "PARTIAL",
         owaspMapping: "OWASP LLM01:2025 / LLM10:2025",
         gdprMapping: "GDPR Art. 32 Automated Processing Integrity",
       },
       {
         id: "ring-5",
         title: "Ring 5 — GDPR SHA-256 Telemetry, Runtime Lockdown & Audit Attestation",
-        active: snap.enabled,
+        active: ring5Active,
         statusLabel: enforce ? "FULL_ENFORCEMENT" : "SHADOW_AUDIT",
         owaspMapping: "OWASP API9:2023",
         gdprMapping: "GDPR Art. 25 Pseudonymization & Art. 32(1)(d)",
@@ -477,6 +585,9 @@ export function createControlPlaneManager(options: {
       activeMode: snap.mode,
       underAttackLockdown: lockdown,
       allowlistedIpCount: engine.allowlistedIps().length,
+      aiGlobalSpentTodayMicros: walletShield ? walletShield.globalSpentTodayMicros() : 0,
+      aiGlobalDailyLimitMicros: walletShield ? walletShield.maxGlobalDailyMicros() : 0,
+      cloudSyncConfigured: isSyncConfigured(),
       evaluatedAt: new Date().toISOString(),
       rings,
       recommendations,
@@ -546,6 +657,8 @@ export function createControlPlaneManager(options: {
         activeMode: posture.activeMode,
         underAttackLockdown: posture.underAttackLockdown,
         allowlistedIpCount: posture.allowlistedIpCount,
+        aiGlobalSpentTodayMicros: posture.aiGlobalSpentTodayMicros,
+        aiGlobalDailyLimitMicros: posture.aiGlobalDailyLimitMicros,
       },
       metrics: {
         totalRequestsEvaluated: snap.totalRequestsEvaluated,
@@ -564,6 +677,7 @@ export function createControlPlaneManager(options: {
         strikeCount: ev.strikeCount,
         banDurationSeconds: ev.banDurationSeconds,
       })),
+      gapFindings: evaluateGapFindings(),
     };
   }
 
@@ -575,7 +689,7 @@ export function createControlPlaneManager(options: {
 
   async function executeSyncWithCloud(fetchImpl: typeof fetch = globalThis.fetch): Promise<CloudSyncOutcome> {
     const now = new Date();
-    if (!endpointUrl || (!endpointUrl.startsWith("https://") && !endpointUrl.startsWith("http://"))) {
+    if (!isSyncConfigured()) {
       return {
         configured: false,
         delivered: false,
@@ -654,7 +768,7 @@ export function createControlPlaneManager(options: {
 
   engine.onAnomalySignal(() => {
     anomalyPending = true;
-    if (!options.autoSync?.enabled || !endpointUrl || fastFlushTimer !== null) {
+    if (!options.autoSync?.enabled || !isSyncConfigured() || fastFlushTimer !== null) {
       return;
     }
     const elapsed = Date.now() - lastSyncCompletedAtMs;
@@ -666,7 +780,7 @@ export function createControlPlaneManager(options: {
     (fastFlushTimer as unknown as { unref?: () => void }).unref?.();
   });
 
-  if (options.autoSync?.enabled && endpointUrl) {
+  if (options.autoSync?.enabled && isSyncConfigured()) {
     const scheduleNext = () => {
       const nextMs = effectiveSyncIntervalSeconds(baseIntervalSeconds) * 1000;
       periodicTimer = setTimeout(async () => {
@@ -692,6 +806,12 @@ export function createControlPlaneManager(options: {
     },
 
     effectiveSyncIntervalSeconds,
+
+    isConfigured: isSyncConfigured,
+
+    registerAttackSurface,
+
+    evaluateGapFindings,
 
     evaluatePosture,
 

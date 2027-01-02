@@ -1,5 +1,7 @@
 package io.openshield.core.internal;
 
+import io.openshield.core.privacy.PrivacyIpHasher;
+
 import java.util.HashSet;
 import java.util.Set;
 
@@ -31,6 +33,7 @@ public final class DistinctResourceTracker {
      */
     public int recordAccessAndCountDistinct(String actorKey, String resourceKey, long nowMillis) {
         long currentWindowId = nowMillis / windowMillis;
+        String safeResourceKey = PrivacyIpHasher.boundKey(resourceKey);
         int[] distinctCount = new int[1];
 
         store.compute(actorKey, nowMillis, (k, existing) -> {
@@ -48,12 +51,16 @@ public final class DistinctResourceTracker {
             }
 
             if (curr.size() < hardCapPerWindow) {
-                curr.add(resourceKey);
+                curr.add(safeResourceKey);
             }
 
-            Set<String> union = new HashSet<>(prev);
-            union.addAll(curr);
-            distinctCount[0] = union.size();
+            int unionSize = curr.size();
+            for (String prevItem : prev) {
+                if (!curr.contains(prevItem)) {
+                    unionSize++;
+                }
+            }
+            distinctCount[0] = unionSize;
 
             return new BoundedTtlStore.ExpiringValue<>(
                     new WindowSet(currentWindowId, Set.copyOf(prev), Set.copyOf(curr)),

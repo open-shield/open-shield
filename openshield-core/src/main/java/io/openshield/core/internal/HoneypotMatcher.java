@@ -49,7 +49,12 @@ public final class HoneypotMatcher {
                 .collect(Collectors.toUnmodifiableSet());
     }
 
+    public static final int MAX_RAW_PATH_LENGTH = 4096;
+
     public boolean isSafeExcludedPath(String rawPath) {
+        if (rawPath != null && rawPath.length() > MAX_RAW_PATH_LENGTH) {
+            return false;
+        }
         String clean = stripQueryAndNormalizeSlashes(rawPath);
         return safeExcludedPaths.contains(clean);
     }
@@ -57,6 +62,9 @@ public final class HoneypotMatcher {
     public MatchResult inspect(String rawPath, boolean honeypotTrapsEnabled) {
         if (rawPath == null || rawPath.isEmpty()) {
             return MatchResult.none();
+        }
+        if (rawPath.length() > MAX_RAW_PATH_LENGTH) {
+            return new MatchResult(true, BlockReason.PATH_TRAVERSAL, "excessive-path-length");
         }
 
         int qIndex = rawPath.indexOf('?');

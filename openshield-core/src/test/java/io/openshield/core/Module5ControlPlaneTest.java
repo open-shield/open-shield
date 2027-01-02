@@ -7,11 +7,14 @@ import io.openshield.core.controlplane.ControlPlaneSyncClient;
 import io.openshield.core.controlplane.DiagnosticSelfTestReport;
 import io.openshield.core.controlplane.RemoteFleetPolicy;
 import io.openshield.core.controlplane.ShieldPostureReport;
+import io.openshield.core.privacy.ClientIpResolver;
+import io.openshield.core.privacy.PrivacyIpHasher;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -278,5 +281,57 @@ class Module5ControlPlaneTest {
         assertEquals(30, managerB.effectiveSyncIntervalSeconds(30));
         assertTrue(podB.evaluateRequest(ShieldRequestContext.anonymous("GET", "/api/invoices/1", attackerIp)).allowed());
         assertTrue(podB.evaluateRequest(ShieldRequestContext.anonymous("POST", "/api/auth/login", otherIp)).allowed());
+    }
+
+    @Test
+    void enforcesControlPlaneSecretAndHttpsGuards128BitSessionFingerprintsPathCapsAndProxyCidrPeeling() {
+        // 1. Control Plane refuses remote sync when secret is blank or remote endpoint uses cleartext HTTP
+        ControlPlaneSyncClient missingSecret = new ControlPlaneSyncClient(
+                "https://cloud.openshield.io/api/v1/sync", "proj", "osk_1", ""
+        );
+        assertFalse(missingSecret.isConfigured());
+        assertThrows(IllegalStateException.class, () -> missingSecret.computeHmacSignature(1700000000L, "{}"));
+
+        ControlPlaneSyncClient insecureHttp = new ControlPlaneSyncClient(
+                "http://cloud.openshield.io/api/v1/sync", "proj", "osk_1", "secret-123"
+        );
+        assertFalse(insecureHttp.isConfigured());
+
+        ControlPlaneSyncClient localhostHttp = new ControlPlaneSyncClient(
+                "http://localhost:3000/api/v1/sync", "proj", "osk_1", "secret-123"
+        );
+        assertTrue(localhostHttp.isConfigured());
+
+        // 2. 128-bit NIST SP 800-107 session token fingerprint parity & 8 KiB DoS ceiling
+        String fp = PrivacyIpHasher.fingerprintToken("eyJhbGciOiJIUzI1NiJ9.doctor-session-42");
+        assertNotNull(fp);
+        assertTrue(fp.matches("^sfp_[0-9a-f]{32}$"));
+        assertNull(PrivacyIpHasher.fingerprintToken("x".repeat(8193)));
+
+        // 3. Oversized rawPath (> 4096 chars) is rejected in O(1) before decoding
+        ShieldEngine engine = new ShieldEngine(ShieldConfig.defaults());
+        ShieldDecision overlongPath = engine.evaluateRequest(
+                ShieldRequestContext.anonymous("GET", "/" + "a".repeat(5000), "198.51.100.12")
+        );
+        assertFalse(overlongPath.allowed());
+        assertEquals(BlockReason.PATH_TRAVERSAL, overlongPath.reason());
+        assertEquals("excessive-path-length", overlongPath.matchedRule());
+
+        // 4. ClientIpResolver defeats untrusted direct XFF/Cloudflare spoofing, peels internal LB hops, and strips :port
+        ClientIpResolver xffResolver = new ClientIpResolver(ClientIpResolver.Strategy.RIGHTMOST_FORWARDED_FOR, null, 2);
+        // Untrusted public peer directly hitting server cannot spoof X-Forwarded-For
+        assertEquals("198.51.100.77", xffResolver.resolve("1.1.1.1, 8.8.8.8", null, "198.51.100.77"));
+        // Trusted local/K8s peer: peels internal LB 10.244.0.5, strips :54321 port, ignores forged leftmost 1.1.1.1
+        assertEquals("203.0.113.42", xffResolver.resolve("1.1.1.1, 203.0.113.42:54321, 10.244.0.5", null, "127.0.0.1"));
+        // Dual-stack IPv4-mapped IPv6 canonicalization
+        assertEquals("203.0.113.42", xffResolver.resolve(null, null, "::ffff:203.0.113.42"));
+        assertEquals("2001:db8::1", xffResolver.resolve("[2001:db8::1]:8443", null, "10.0.0.1"));
+        assertEquals("10.0.0.1", xffResolver.resolve(":::::", null, "10.0.0.1"));
+
+        ClientIpResolver cfResolver = new ClientIpResolver(ClientIpResolver.Strategy.CLOUDFLARE, List.of("10.0.0.0/8"), 2);
+        // Direct untrusted non-Cloudflare peer cannot forge CF-Connecting-IP
+        assertEquals("198.51.100.77", cfResolver.resolve(null, "1.2.3.4", "198.51.100.77"));
+        // Official Cloudflare edge CIDR peer (104.16.10.5) is trusted for CF-Connecting-IP
+        assertEquals("203.0.113.88", cfResolver.resolve(null, "203.0.113.88", "104.16.10.5"));
     }
 }

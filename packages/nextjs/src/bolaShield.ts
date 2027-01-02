@@ -1,7 +1,14 @@
-import type { ShieldEngine } from "./engine.js";
+import { DistinctResourceTracker, type ShieldEngine } from "./engine.js";
 import type { ActorTier, ShieldDecision } from "./types.js";
 
 const HANDLE_PREFIX = "oid1";
+const MAX_BOLA_KEY_LENGTH = 256;
+
+function boundKey(raw: string | null | undefined, fallback: string): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+  return trimmed.length <= MAX_BOLA_KEY_LENGTH ? trimmed : trimmed.slice(0, MAX_BOLA_KEY_LENGTH);
+}
 
 function toBase64Url(input: string): string {
   const bytes = new TextEncoder().encode(input);
@@ -120,36 +127,18 @@ export function createBolaGuard(options: {
   readonly windowSeconds?: number;
   readonly maxUnauthorizedProbes?: number;
   readonly maxDeniedStatusProbes?: number;
+  readonly maxTrackedActors?: number;
   readonly clock?: () => number;
 }) {
   const { engine, isOwner } = options;
-  const windowMs = Math.max(10, options.windowSeconds ?? 60) * 1000;
+  const windowSec = Math.max(10, options.windowSeconds ?? 60);
   const maxUnauthorized = Math.max(1, options.maxUnauthorizedProbes ?? 3);
   const maxDenied = Math.max(2, options.maxDeniedStatusProbes ?? 5);
+  const maxActors = Math.max(256, options.maxTrackedActors ?? 50_000);
   const clock = options.clock ?? (() => Date.now());
 
-  const unauthorizedBuckets = new Map<string, { expiresAt: number; ids: Set<string> }>();
-  const deniedBuckets = new Map<string, { expiresAt: number; ids: Set<string> }>();
-
-  function trackDistinct(
-    map: Map<string, { expiresAt: number; ids: Set<string> }>,
-    key: string,
-    resourceKey: string,
-  ): number {
-    const now = clock();
-    const existing = map.get(key);
-    if (!existing || existing.expiresAt <= now) {
-      if (map.size >= 5_000) {
-        const firstKey = map.keys().next().value;
-        if (firstKey !== undefined) map.delete(firstKey);
-      }
-      const next = { expiresAt: now + windowMs, ids: new Set([resourceKey]) };
-      map.set(key, next);
-      return 1;
-    }
-    existing.ids.add(resourceKey);
-    return existing.ids.size;
-  }
+  const unauthorizedTracker = new DistinctResourceTracker(windowSec, maxUnauthorized, maxActors);
+  const deniedTracker = new DistinctResourceTracker(windowSec, maxDenied, maxActors);
 
   return {
     async verifyOwnership(params: BolaOwnershipParams): Promise<ShieldDecision> {
@@ -188,24 +177,42 @@ export function createBolaGuard(options: {
         };
       }
 
-      const actorKey = `bola:${params.actorId ?? params.clientIp}:${params.sessionFingerprint ?? "nosession"}`;
-      const resKey = `${params.resourceType}:${params.resourceId ?? "missing"}`;
-      const count = trackDistinct(unauthorizedBuckets, actorKey, resKey);
+      const safeActor = boundKey(params.actorId, boundKey(params.clientIp, "unknown"));
+      const safeFp = boundKey(params.sessionFingerprint, "nosession");
+      const safeType = boundKey(params.resourceType, "resource");
+      const safeId = boundKey(params.resourceId, "missing");
+      const actorKey = `bola:${safeActor}:${safeFp}`;
+      const resKey = `${safeType}:${safeId}`;
+      const count = unauthorizedTracker.recordAccessAndCountDistinct(actorKey, resKey, clock());
 
-      const status = count >= maxUnauthorized && params.sessionFingerprint ? 401 : params.stealthNotFound ? 404 : 403;
-      const reason = status === 401 ? "SESSION_REVOKED" : "BOLA_IDOR_ATTEMPT";
+      const rule = `bola-ownership:${safeType}`;
+      const cleanFp = params.sessionFingerprint?.trim();
+      if (count >= maxUnauthorized && cleanFp) {
+        return engine.revokeSessionOnViolation(
+          params.method,
+          params.rawPath,
+          params.clientIp,
+          params.actorId,
+          params.actorTier,
+          cleanFp,
+          "BOLA_IDOR_ATTEMPT",
+          count,
+          `${rule}:session-revoked`,
+        );
+      }
+
       return engine.reportModuleViolation(
         params.method,
         params.rawPath,
         params.clientIp,
         params.actorId,
         params.actorTier,
-        status === 401 ? "SESSION_COMPROMISED_REVOKED" : "BOLA_IDOR_BLOCKED",
-        reason,
-        status,
+        "BOLA_IDOR_BLOCKED",
+        "BOLA_IDOR_ATTEMPT",
+        params.stealthNotFound ? 404 : 403,
         0,
         false,
-        `bola-ownership:${params.resourceType}:distinct=${count}`,
+        `${rule}:distinct=${count}`,
       );
     },
 
@@ -219,7 +226,11 @@ export function createBolaGuard(options: {
       readonly resourceKey: string;
       readonly httpStatus: number;
     }): ShieldDecision {
-      if (!params.actorId?.trim() || (params.httpStatus !== 403 && params.httpStatus !== 404)) {
+      if (
+        !params.actorId?.trim() ||
+        !params.resourceKey?.trim() ||
+        (params.httpStatus !== 403 && params.httpStatus !== 404)
+      ) {
         return {
           allowed: true,
           wouldBlockInEnforce: false,
@@ -230,8 +241,14 @@ export function createBolaGuard(options: {
           matchedRule: null,
         };
       }
-      const actorKey = `bola:${params.actorId}:${params.sessionFingerprint ?? "nosession"}`;
-      const count = trackDistinct(deniedBuckets, actorKey, params.resourceKey);
+      const safeActor = boundKey(params.actorId, "unknown");
+      const safeFp = boundKey(params.sessionFingerprint, "nosession");
+      const actorKey = `bola:${safeActor}:${safeFp}`;
+      const count = deniedTracker.recordAccessAndCountDistinct(
+        actorKey,
+        boundKey(params.resourceKey, "resource"),
+        clock(),
+      );
       if (count < maxDenied) {
         return {
           allowed: true,
@@ -243,19 +260,33 @@ export function createBolaGuard(options: {
           matchedRule: null,
         };
       }
-      const status = params.sessionFingerprint ? 401 : 403;
+      const rule = `bola-denied-probe:${params.httpStatus}:distinct=${count}`;
+      const cleanFp = params.sessionFingerprint?.trim();
+      if (cleanFp) {
+        return engine.revokeSessionOnViolation(
+          params.method,
+          params.rawPath,
+          params.clientIp,
+          params.actorId,
+          params.actorTier,
+          cleanFp,
+          "BOLA_IDOR_ATTEMPT",
+          count,
+          rule,
+        );
+      }
       return engine.reportModuleViolation(
         params.method,
         params.rawPath,
         params.clientIp,
         params.actorId,
         params.actorTier,
-        status === 401 ? "SESSION_COMPROMISED_REVOKED" : "BOLA_IDOR_BLOCKED",
-        status === 401 ? "SESSION_REVOKED" : "BOLA_IDOR_ATTEMPT",
-        status,
+        "BOLA_IDOR_BLOCKED",
+        "BOLA_IDOR_ATTEMPT",
+        403,
         0,
         false,
-        `bola-denied-probe:${params.httpStatus}:distinct=${count}`,
+        rule,
       );
     },
   };

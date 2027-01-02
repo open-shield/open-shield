@@ -23,6 +23,8 @@ public class OpenShieldProperties {
     private boolean enabled = true;
     private ShieldMode mode = ShieldMode.ENFORCE;
     private IpResolutionStrategy ipStrategy = IpResolutionStrategy.RIGHTMOST_FORWARDED_FOR;
+    private List<String> trustedProxies = new ArrayList<>();
+    private int maxTrustedProxyHops = 2;
     private int maxTrackedActors = 50_000;
     private List<String> safeExcludedPaths = new ArrayList<>(ShieldConfig.DEFAULT_SAFE_EXCLUDED_PATHS);
     private List<String> trustedRoles = new ArrayList<>(List.of("ROLE_DOCTOR", "ROLE_ADMIN"));
@@ -152,6 +154,22 @@ public class OpenShieldProperties {
 
     public void setIpStrategy(IpResolutionStrategy ipStrategy) {
         this.ipStrategy = ipStrategy;
+    }
+
+    public List<String> getTrustedProxies() {
+        return trustedProxies;
+    }
+
+    public void setTrustedProxies(List<String> trustedProxies) {
+        this.trustedProxies = trustedProxies;
+    }
+
+    public int getMaxTrustedProxyHops() {
+        return maxTrustedProxyHops;
+    }
+
+    public void setMaxTrustedProxyHops(int maxTrustedProxyHops) {
+        this.maxTrustedProxyHops = maxTrustedProxyHops;
     }
 
     public int getMaxTrackedActors() {
@@ -284,7 +302,7 @@ public class OpenShieldProperties {
 
     public static class PreAuthBurst {
         private boolean enabled = true;
-        private int maxRequests = 120;
+        private int maxRequests = 150;
         private int windowSeconds = 10;
 
         public boolean isEnabled() {
@@ -314,7 +332,7 @@ public class OpenShieldProperties {
 
     public static class AutoQuarantine {
         private boolean enabled = true;
-        private int maxErrors = 20;
+        private int maxErrors = 25;
         private int windowSeconds = 30;
         private long baseBanSeconds = 900L;
         private long maxBanSeconds = 86_400L;
@@ -726,6 +744,7 @@ public class OpenShieldProperties {
         private String projectId = "default-saas";
         private String apiKey = "";
         private String hmacSecret = "";
+        private boolean allowInsecureHttp = false;
         private boolean autoSyncEnabled = true;
         private int syncIntervalSeconds = 30;
 
@@ -759,6 +778,14 @@ public class OpenShieldProperties {
 
         public void setHmacSecret(String hmacSecret) {
             this.hmacSecret = hmacSecret;
+        }
+
+        public boolean isAllowInsecureHttp() {
+            return allowInsecureHttp;
+        }
+
+        public void setAllowInsecureHttp(boolean allowInsecureHttp) {
+            this.allowInsecureHttp = allowInsecureHttp;
         }
 
         public boolean isAutoSyncEnabled() {

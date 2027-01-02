@@ -64,7 +64,11 @@ public class OpenShieldAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(TrustedClientIpResolver.class)
     public TrustedClientIpResolver openShieldClientIpResolver(OpenShieldProperties properties) {
-        return new TrustedClientIpResolver(properties.getIpStrategy());
+        return new TrustedClientIpResolver(
+                properties.getIpStrategy(),
+                properties.getTrustedProxies(),
+                properties.getMaxTrustedProxyHops()
+        );
     }
 
     @Bean
@@ -190,7 +194,8 @@ public class OpenShieldAutoConfiguration {
                 cp.getEndpointUrl(),
                 cp.getProjectId(),
                 cp.getApiKey(),
-                cp.getHmacSecret()
+                cp.getHmacSecret(),
+                cp.isAllowInsecureHttp()
         );
     }
 

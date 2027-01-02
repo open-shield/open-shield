@@ -2,6 +2,7 @@ import type {
   ActorTier,
   BlockReason,
   CompromisedSessionEvent,
+  IpResolutionOptions,
   IpResolutionStrategy,
   NextShieldOptions,
   QuotaDecision,
@@ -20,6 +21,7 @@ import {
   deriveFleetPrivacySeed,
   sanitizePathForTelemetry,
   sha256Prefix16Hex,
+  sha256Prefix32Hex,
 } from "./privacy.js";
 
 export { deriveFleetPrivacySeed };
@@ -135,9 +137,41 @@ export const DEFAULT_SAFE_EXCLUDED_PATHS = [
   "/~offline",
 ] as const;
 
+export const MAX_BEARER_HEADER_LENGTH = 8_192;
+
+/**
+ * Computes a non-reversible 128-bit (NIST SP 800-107 compliant) SHA-256 session token fingerprint
+ * (`sfp_<32hex>`), byte-for-byte identical to Java's `PrivacyIpHasher.fingerprintToken`.
+ */
 export function fingerprintToken(rawToken: string | null | undefined): string | null {
-  if (!rawToken || !rawToken.trim()) return null;
-  return `sfp_${sha256Prefix16Hex(rawToken.trim())}`;
+  if (!rawToken) return null;
+  const trimmed = rawToken.trim();
+  if (!trimmed || trimmed.length > MAX_BEARER_HEADER_LENGTH) return null;
+  return `sfp_${sha256Prefix32Hex(trimmed)}`;
+}
+
+/**
+ * Extracts a 128-bit `sfp_<32hex>` session fingerprint from an `Authorization: Bearer <token>` header,
+ * enforcing an 8 KiB length ceiling to prevent oversized header hashing DoS.
+ */
+export function extractBearerFingerprint(headers: Headers): string | null {
+  const auth = headers.get("authorization");
+  if (!auth || auth.length < 16 || auth.length > MAX_BEARER_HEADER_LENGTH) {
+    return null;
+  }
+  if (auth.slice(0, 7).toLowerCase() !== "bearer ") {
+    return null;
+  }
+  return fingerprintToken(auth.slice(7));
+}
+
+export const MAX_STORE_KEY_LENGTH = 256;
+export const MAX_RAW_PATH_LENGTH = 4_096;
+const MAX_EXPIRED_SCAN_BUDGET = 2_048;
+
+export function boundStoreKey(rawKey: string): string {
+  if (rawKey.length <= MAX_STORE_KEY_LENGTH) return rawKey;
+  return `${rawKey.slice(0, 208)}#${sha256Prefix16Hex(rawKey)}`;
 }
 
 interface ExpiringEntry<V> {
@@ -154,26 +188,28 @@ export class BoundedTtlStore<V> {
   }
 
   get(key: string, nowMillis: number): V | undefined {
-    const entry = this.map.get(key);
+    const safeKey = boundStoreKey(key);
+    const entry = this.map.get(safeKey);
     if (!entry) return undefined;
     if (entry.expiresAt <= nowMillis) {
-      this.map.delete(key);
+      this.map.delete(safeKey);
       return undefined;
     }
     return entry.value;
   }
 
   set(key: string, value: V, expiresAt: number, nowMillis: number): void {
-    if (this.map.has(key)) {
-      this.map.delete(key);
+    const safeKey = boundStoreKey(key);
+    if (this.map.has(safeKey)) {
+      this.map.delete(safeKey);
     } else if (this.map.size >= this.maxEntries) {
       this.evictToCapacity(nowMillis);
     }
-    this.map.set(key, { value, expiresAt });
+    this.map.set(safeKey, { value, expiresAt });
   }
 
   delete(key: string): void {
-    this.map.delete(key);
+    this.map.delete(boundStoreKey(key));
   }
 
   size(): number {
@@ -181,13 +217,21 @@ export class BoundedTtlStore<V> {
   }
 
   private evictToCapacity(nowMillis: number): void {
+    let scanned = 0;
     for (const [k, entry] of this.map) {
       if (entry.expiresAt <= nowMillis) {
         this.map.delete(k);
       }
+      scanned += 1;
+      if (scanned >= MAX_EXPIRED_SCAN_BUDGET && this.map.size < this.maxEntries) {
+        return;
+      }
+      if (scanned >= MAX_EXPIRED_SCAN_BUDGET * 2) {
+        break;
+      }
     }
     if (this.map.size < this.maxEntries) return;
-    const toShed = Math.max(1, Math.floor(this.maxEntries * 0.1));
+    const toShed = Math.min(1_024, Math.max(1, Math.floor(this.maxEntries * 0.1)));
     let removed = 0;
     for (const k of this.map.keys()) {
       this.map.delete(k);
@@ -374,23 +418,27 @@ export class DistinctResourceTracker {
 
   recordAccessAndCountDistinct(actorKey: string, resourceKey: string, nowMillis: number): number {
     const currentWindowId = Math.floor(nowMillis / this.windowMillis);
+    const safeResourceKey = boundStoreKey(resourceKey);
     const existing = this.store.get(actorKey, nowMillis);
-    let prev: ReadonlySet<string> = new Set();
-    let curr = new Set<string>();
-    if (existing) {
-      if (existing.windowId === currentWindowId) {
-        prev = existing.previousIds;
-        curr = new Set(existing.currentIds);
-      } else if (existing.windowId === currentWindowId - 1) {
-        prev = existing.currentIds;
-        curr = new Set();
-      }
+    let prev: ReadonlySet<string>;
+    let curr: Set<string>;
+    if (existing && existing.windowId === currentWindowId) {
+      prev = existing.previousIds;
+      curr = existing.currentIds;
+    } else if (existing && existing.windowId === currentWindowId - 1) {
+      prev = existing.currentIds;
+      curr = new Set<string>();
+    } else {
+      prev = new Set<string>();
+      curr = new Set<string>();
     }
     if (curr.size < this.hardCap) {
-      curr.add(resourceKey);
+      curr.add(safeResourceKey);
     }
-    const union = new Set<string>(prev);
-    for (const item of curr) union.add(item);
+    let unionSize = curr.size;
+    for (const item of prev) {
+      if (!curr.has(item)) unionSize += 1;
+    }
 
     this.store.set(
       actorKey,
@@ -398,7 +446,7 @@ export class DistinctResourceTracker {
       nowMillis + 2 * this.windowMillis,
       nowMillis,
     );
-    return union.size;
+    return unionSize;
   }
 
   reset(actorKey: string): void {
@@ -429,35 +477,278 @@ function collapseSlashes(path: string): string {
   return withLeading.replace(/\/{2,}/g, "/");
 }
 
+export const DEFAULT_TRUSTED_PROXY_CIDRS = [
+  "127.0.0.0/8",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "169.254.0.0/16",
+  "100.64.0.0/10",
+  "::1/128",
+  "fc00::/7",
+  "fe80::/10",
+] as const;
+
+export const CLOUDFLARE_PROXY_CIDRS = [
+  "173.245.48.0/20",
+  "103.21.244.0/22",
+  "103.22.200.0/22",
+  "103.31.4.0/22",
+  "141.101.64.0/18",
+  "108.162.192.0/18",
+  "190.93.240.0/20",
+  "188.114.96.0/20",
+  "197.234.240.0/22",
+  "198.41.128.0/17",
+  "162.158.0.0/15",
+  "104.16.0.0/13",
+  "104.24.0.0/14",
+  "172.64.0.0/13",
+  "131.0.72.0/22",
+  "2400:cb00::/32",
+  "2606:4700::/32",
+  "2803:f800::/32",
+  "2405:b500::/32",
+  "2405:8100::/32",
+  "2a06:98c0::/29",
+  "2c0f:f248::/32",
+] as const;
+
+interface ParsedIp {
+  readonly bytes: Uint8Array;
+  readonly canonical: string;
+}
+
+interface CidrBlock {
+  readonly networkBytes: Uint8Array;
+  readonly prefixBits: number;
+}
+
+function isValidPortStr(port: string): boolean {
+  if (!port || port.length > 5 || !/^\d+$/.test(port)) return false;
+  const n = Number.parseInt(port, 10);
+  return n >= 1 && n <= 65_535;
+}
+
+function parseIpv4Bytes(s: string): Uint8Array | null {
+  if (s.length < 7 || s.length > 15) return null;
+  const parts = s.split(".");
+  if (parts.length !== 4) return null;
+  const out = new Uint8Array(4);
+  for (let i = 0; i < 4; i++) {
+    const p = parts[i]!;
+    if (!p || p.length > 3 || !/^\d+$/.test(p)) return null;
+    if (p.length > 1 && p.startsWith("0")) return null;
+    const n = Number.parseInt(p, 10);
+    if (n < 0 || n > 255) return null;
+    out[i] = n;
+  }
+  return out;
+}
+
+function parseIpv6Side(part: string, allowTrailingIpv4: boolean): number[] | null {
+  if (!part) return [];
+  const tokens = part.split(":");
+  const groups: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (!tok) return null;
+    if (allowTrailingIpv4 && i === tokens.length - 1 && tok.includes(".")) {
+      const v4 = parseIpv4Bytes(tok);
+      if (!v4) return null;
+      groups.push(((v4[0]! << 8) | v4[1]!) >>> 0);
+      groups.push(((v4[2]! << 8) | v4[3]!) >>> 0);
+      continue;
+    }
+    if (tok.length > 4 || !/^[0-9a-fA-F]{1,4}$/.test(tok)) return null;
+    groups.push(Number.parseInt(tok, 16));
+  }
+  return groups;
+}
+
+function parseIpv6Bytes(s: string): Uint8Array | null {
+  if (s.length < 2 || s.includes(":::")) return null;
+  const dc = s.indexOf("::");
+  if (dc >= 0 && s.indexOf("::", dc + 2) >= 0) return null;
+  const leftPart = dc >= 0 ? s.slice(0, dc) : s;
+  const rightPart = dc >= 0 ? s.slice(dc + 2) : "";
+  if (dc < 0 && (s.startsWith(":") || s.endsWith(":"))) return null;
+  if (dc >= 0 && (leftPart.startsWith(":") || rightPart.endsWith(":"))) return null;
+
+  const left = parseIpv6Side(leftPart, rightPart.length === 0 && dc < 0);
+  if (!left) return null;
+  const right = dc >= 0 ? parseIpv6Side(rightPart, true) : [];
+  if (!right) return null;
+
+  const total = left.length + right.length;
+  if (dc >= 0 ? total >= 8 : total !== 8) return null;
+
+  const out = new Uint8Array(16);
+  let pos = 0;
+  for (const g of left) {
+    out[pos++] = (g >>> 8) & 0xff;
+    out[pos++] = g & 0xff;
+  }
+  pos += (8 - total) * 2;
+  for (const g of right) {
+    out[pos++] = (g >>> 8) & 0xff;
+    out[pos++] = g & 0xff;
+  }
+  return out;
+}
+
+function parseLiteralIp(raw: string | null | undefined): ParsedIp | null {
+  if (!raw) return null;
+  let s = raw.trim();
+  if (!s || s.length > 80) return null;
+
+  if (s.startsWith("[")) {
+    const close = s.indexOf("]");
+    if (close <= 1) return null;
+    if (close + 1 < s.length) {
+      if (s[close + 1] !== ":" || !isValidPortStr(s.slice(close + 2))) return null;
+    }
+    s = s.slice(1, close);
+  }
+
+  const pct = s.indexOf("%");
+  if (pct >= 0) {
+    if (pct === 0) return null;
+    s = s.slice(0, pct);
+  }
+
+  const firstColon = s.indexOf(":");
+  if (firstColon < 0) {
+    const v4 = parseIpv4Bytes(s);
+    return v4 ? { bytes: v4, canonical: `${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}` } : null;
+  }
+
+  const secondColon = s.indexOf(":", firstColon + 1);
+  if (secondColon < 0 && s.includes(".")) {
+    const host = s.slice(0, firstColon);
+    const port = s.slice(firstColon + 1);
+    if (!isValidPortStr(port)) return null;
+    const v4 = parseIpv4Bytes(host);
+    return v4 ? { bytes: v4, canonical: `${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}` } : null;
+  }
+
+  const v6 = parseIpv6Bytes(s);
+  if (!v6) return null;
+  let mappedV4 = v6[10] === 0xff && v6[11] === 0xff;
+  for (let i = 0; i < 10 && mappedV4; i++) {
+    if (v6[i] !== 0) mappedV4 = false;
+  }
+  if (mappedV4) {
+    const v4 = v6.slice(12, 16);
+    return { bytes: v4, canonical: `${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}` };
+  }
+  return { bytes: v6, canonical: s.toLowerCase() };
+}
+
+function compileCidrs(specs: readonly string[]): readonly CidrBlock[] {
+  const out: CidrBlock[] = [];
+  for (const raw of specs) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    const slash = trimmed.indexOf("/");
+    const ipPart = slash >= 0 ? trimmed.slice(0, slash) : trimmed;
+    const parsed = parseLiteralIp(ipPart);
+    if (!parsed) continue;
+    const maxBits = parsed.bytes.length * 8;
+    let prefix = maxBits;
+    if (slash >= 0) {
+      const pStr = trimmed.slice(slash + 1).trim();
+      if (!/^\d{1,3}$/.test(pStr)) continue;
+      prefix = Number.parseInt(pStr, 10);
+      if (prefix < 0 || prefix > maxBits) continue;
+    }
+    out.push({ networkBytes: parsed.bytes, prefixBits: prefix });
+  }
+  return out;
+}
+
+function matchesCidrBlocks(candidate: Uint8Array, blocks: readonly CidrBlock[]): boolean {
+  for (const b of blocks) {
+    if (candidate.length !== b.networkBytes.length) continue;
+    const fullBytes = Math.floor(b.prefixBits / 8);
+    const remBits = b.prefixBits % 8;
+    let ok = true;
+    for (let i = 0; i < fullBytes; i++) {
+      if (candidate[i] !== b.networkBytes[i]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok && remBits > 0) {
+      const mask = (0xff << (8 - remBits)) & 0xff;
+      ok = (candidate[fullBytes]! & mask) === (b.networkBytes[fullBytes]! & mask);
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+const DEFAULT_TRUSTED_BLOCKS = compileCidrs(DEFAULT_TRUSTED_PROXY_CIDRS);
+const CLOUDFLARE_BLOCKS = compileCidrs(CLOUDFLARE_PROXY_CIDRS);
+
+/**
+ * Strictly validates, strips ephemeral `:port` / brackets / zone IDs, and canonicalizes IPv4/IPv6 literals
+ * (including `::ffff:a.b.c.d` -> `a.b.c.d`). Returns `null` on invalid syntax.
+ */
+export function normalizeIpLiteral(raw: string | null | undefined): string | null {
+  return parseLiteralIp(raw)?.canonical ?? null;
+}
+
 export function resolveTrustedClientIp(
   headers: Headers,
   strategy: IpResolutionStrategy = "rightmost_forwarded_for",
   directFallback?: string | null,
+  options?: IpResolutionOptions,
 ): string {
-  const sanitize = (raw: string | null | undefined): string | null => {
-    if (!raw) return null;
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.length > 64) return null;
-    return /^[0-9a-fA-F.:[\]]+$/.test(trimmed) ? trimmed : null;
-  };
+  const parsedPeer = parseLiteralIp(directFallback);
+  if (strategy === "direct") {
+    return parsedPeer?.canonical ?? "unknown";
+  }
+
+  const maxHops = Math.max(1, Math.min(16, Math.trunc(options?.maxTrustedProxyHops ?? 2)));
+  const trustedBlocks =
+    options?.trustedProxies && options.trustedProxies.length > 0
+      ? compileCidrs(options.trustedProxies)
+      : DEFAULT_TRUSTED_BLOCKS;
+
+  const isTrusted = (bytes: Uint8Array): boolean =>
+    matchesCidrBlocks(bytes, trustedBlocks) ||
+    (strategy === "cloudflare" && matchesCidrBlocks(bytes, CLOUDFLARE_BLOCKS));
+
+  // Peer Trust Gate: ignore spoofable forwarding headers if direct TCP peer is an untrusted public IP
+  if (parsedPeer && !isTrusted(parsedPeer.bytes)) {
+    return parsedPeer.canonical;
+  }
 
   if (strategy === "cloudflare") {
-    const cf = sanitize(headers.get("cf-connecting-ip"));
-    if (cf) return cf;
+    const cf = parseLiteralIp(headers.get("cf-connecting-ip"));
+    if (cf) return cf.canonical;
   }
 
-  if (strategy === "rightmost_forwarded_for" || strategy === "cloudflare") {
-    const xff = headers.get("x-forwarded-for");
-    if (xff) {
-      const hops = xff.split(",");
-      for (let i = hops.length - 1; i >= 0; i--) {
-        const candidate = sanitize(hops[i]);
-        if (candidate) return candidate;
+  const xff = headers.get("x-forwarded-for");
+  if (xff && xff.length <= 2_048) {
+    const hops = xff.split(",");
+    let skipped = 0;
+    let lastValidTrusted: string | null = null;
+    for (let i = hops.length - 1; i >= 0; i--) {
+      const candidate = parseLiteralIp(hops[i]);
+      if (!candidate) break;
+      if (skipped < maxHops && isTrusted(candidate.bytes)) {
+        lastValidTrusted = candidate.canonical;
+        skipped += 1;
+        continue;
       }
+      return candidate.canonical;
     }
+    if (lastValidTrusted) return lastValidTrusted;
   }
 
-  return sanitize(directFallback) ?? "unknown";
+  return parsedPeer?.canonical ?? "unknown";
 }
 
 const ALLOW_DECISION: ShieldDecision = {
@@ -846,7 +1137,7 @@ export class ShieldEngine {
 
     // Distinct-Resource Anti-Exfiltration DLP
     if (this.exfiltrationEnabled) {
-      const resourceKey = explicitResourceKey?.trim().toLowerCase() || this.extractResourceKey(rawPath);
+      const resourceKey = explicitResourceKey?.trim().toLowerCase() || this.extractProtectedResourceKey(rawPath);
       if (resourceKey) {
         const dlpKey = sessionFingerprint ? `dlp:sess:${sessionFingerprint}` : `dlp:${actorBaseKey}`;
         const distinctCount = this.distinctTracker.recordAccessAndCountDistinct(dlpKey, resourceKey, now);
@@ -1288,6 +1579,58 @@ export class ShieldEngine {
     return decision;
   }
 
+  /**
+   * Revokes a compromised session fingerprint in `RevokedSessionStore` (e.g. after repeated BOLA/IDOR probes)
+   * and triggers `onSessionCompromised` in full parity with Java's `ShieldEngine.revokeSessionOnViolation`.
+   */
+  revokeSessionOnViolation(
+    method: string,
+    rawPath: string,
+    clientIp: string,
+    actorId: string | null,
+    tier: ActorTier,
+    sessionFingerprint: string,
+    triggerReason: Exclude<BlockReason, "NONE">,
+    distinctCount: number,
+    matchedRule: string,
+  ): ShieldDecision {
+    if (!this.enabled) return ALLOW_DECISION;
+    const now = this.clock();
+    const fp = sessionFingerprint.trim();
+    if (fp) {
+      this.revokeSessionOnce(
+        fp,
+        actorId,
+        tier,
+        clientIp,
+        rawPath,
+        triggerReason,
+        distinctCount,
+        matchedRule,
+        now,
+      );
+    }
+    const decision = this.makeViolation(
+      "SESSION_REVOKED",
+      401,
+      1,
+      Math.max(1, distinctCount),
+      matchedRule,
+    );
+    this.emit(
+      "SESSION_COMPROMISED_REVOKED",
+      "SESSION_REVOKED",
+      (method || "GET").toUpperCase(),
+      rawPath,
+      actorId ? `${clientIp}|${actorId}` : clientIp,
+      Math.max(1, distinctCount),
+      0,
+      matchedRule,
+      now,
+    );
+    return decision;
+  }
+
   snapshot(): ShieldMetricsSnapshot {
     return {
       enabled: this.enabled,
@@ -1302,13 +1645,35 @@ export class ShieldEngine {
     };
   }
 
-  private extractResourceKey(rawPath: string): string | null {
-    if (this.resourcePatterns.length === 0 || !rawPath) return null;
+  ringConfigStatus(): {
+    readonly enabled: boolean;
+    readonly honeypotEnabled: boolean;
+    readonly preAuthBurstEnabled: boolean;
+    readonly costQuotasEnabled: boolean;
+    readonly exfiltrationEnabled: boolean;
+    readonly dlpPatterns: readonly RegExp[];
+    readonly quotaPrefixes: readonly string[];
+  } {
+    return {
+      enabled: this.enabled,
+      honeypotEnabled: this.honeypotEnabled,
+      preAuthBurstEnabled: this.preAuthBurstEnabled,
+      costQuotasEnabled: this.costQuotasEnabled,
+      exfiltrationEnabled: this.exfiltrationEnabled,
+      dlpPatterns: this.resourcePatterns.map((p) => p.pathRegex),
+      quotaPrefixes: this.routeRules.map((r) => r.pathPrefix),
+    };
+  }
+
+  extractProtectedResourceKey(rawPath: string): string | null {
+    if (this.resourcePatterns.length === 0 || !rawPath || rawPath.length > MAX_RAW_PATH_LENGTH) {
+      return null;
+    }
     const cleanPath = rawPath.split("?")[0] ?? "/";
     for (const pattern of this.resourcePatterns) {
       const m = pattern.pathRegex.exec(cleanPath);
       if (m?.[1]?.trim()) {
-        return `${pattern.category}:${m[1].trim().toLowerCase()}`;
+        return boundStoreKey(`${pattern.category}:${m[1].trim().toLowerCase()}`);
       }
     }
     return null;
@@ -1446,6 +1811,9 @@ export class ShieldEngine {
 
   private inspectPath(rawPath: string): { reason: Exclude<BlockReason, "NONE">; rule: string } | null {
     if (!rawPath) return null;
+    if (rawPath.length > MAX_RAW_PATH_LENGTH) {
+      return { reason: "PATH_TRAVERSAL", rule: "excessive-path-length" };
+    }
     const pathPart = rawPath.split("?")[0] ?? "/";
     const decodedOnce = percentDecodeSafe(pathPart);
     if (decodedOnce === null) {
@@ -1487,6 +1855,7 @@ export class ShieldEngine {
   }
 
   private isSafeExcluded(rawPath: string): boolean {
+    if (rawPath && rawPath.length > MAX_RAW_PATH_LENGTH) return false;
     const pathPart = (rawPath || "/").split("?")[0] ?? "/";
     return this.safePaths.has(collapseSlashes(pathPart).toLowerCase());
   }

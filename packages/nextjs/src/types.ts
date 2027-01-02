@@ -54,6 +54,13 @@ export type IpResolutionStrategy =
   | "cloudflare"
   | "direct";
 
+export interface IpResolutionOptions {
+  /** Custom trusted reverse-proxy IPv4/IPv6 literals or CIDRs. Defaults to RFC 1918 / loopback / link-local / CGNAT. */
+  readonly trustedProxies?: readonly string[];
+  /** Maximum number of trusted internal proxy hops peeled right-to-left from `X-Forwarded-For` (1–16, default 2). */
+  readonly maxTrustedProxyHops?: number;
+}
+
 export interface TierQuotaConfig {
   readonly capacity: number;
   readonly refillPerSecond: number;
@@ -131,6 +138,10 @@ export interface NextShieldOptions {
   readonly enabled?: boolean;
   readonly mode?: ShieldMode;
   readonly ipStrategy?: IpResolutionStrategy;
+  readonly trustedProxies?: readonly string[];
+  readonly maxTrustedProxyHops?: number;
+  readonly deferIpQuarantineToPostAuth?: boolean;
+  readonly extractSessionFingerprint?: (request: Request) => string | null;
   readonly maxTrackedActors?: number;
   readonly safeExcludedPaths?: readonly string[];
   readonly privacySaltSeed?: string;

@@ -5,6 +5,15 @@ Whenever a permanent rule emerges here, promote a 1–2 line guardrail to the ow
 
 ---
 
+## 2027-01-02 — P0/P1 Security Hardening, Zero-DNS Proxy CIDR Trust & Full Java/TS Cryptographic Parity (`v1.1.0`)
+- **Context**: Comparative security audit across `openshield-core`, `openshield-spring-boot-starter`, `@open-shield/nextjs`, and `openshield-cloud` identified TypeScript parity gaps (`bolaShield.ts` returning `401` without fencing `sessionFingerprint` in `ShieldEngine.revokedSessions` and using unbounded `Set`s; `formShield.ts` falling back to static `"openshield-ephemeral-seed"` with a non-HMAC digest; `aiShield.ts` using an unbounded `Map`; `controlPlane.ts` omitting `gapFindings` posture deductions), a cross-SDK session fingerprint length mismatch (`24` vs `16` hex), an overly permissive optional-tail Italian RAG regex (`rag-it-instruction-override`), and lack of trusted-proxy CIDR peeling / `:port` stripping.
+- **Decisions**:
+  1. Exposed `ShieldEngine.revokeSessionOnViolation` in TypeScript and migrated `createBolaGuard` (`bolaShield.ts`) and `createAiWalletShield` (`aiShield.ts`) to `DistinctResourceTracker` and `BoundedTtlStore` with `256`-char collision-resistant key bounding and a `4096`-char `rawPath` ceiling.
+  2. Standardized session token fingerprints (`PrivacyIpHasher.fingerprintToken` / `fingerprintToken`) to **128-bit NIST SP 800-107 SHA-256 (`sfp_<32hex>`)** with an `8 KiB` token cap, and aligned `createFormShield` (`formShield.ts`) to 256-bit CSPRNG + 128-bit `HMAC-SHA256` (`ost1.<ts>.<32hex>`) byte-for-byte compatible with Java `FormShield`.
+  3. Added zero-DNS binary literal IPv4/IPv6 validation, `:port` stripping, `::ffff:IPv4` canonicalization, Cloudflare/RFC 1918 CIDR peer trust verification, and right-to-left `maxTrustedProxyHops` peeling (`ClientIpResolver.java` + `resolveTrustedClientIp`).
+  4. Removed `"openshield-unsigned-local"` fallback from `ControlPlaneSyncClient` and `controlPlane.ts`, enforced explicit `hmacSecret` + `https://` (or loopback/`allowInsecureHttp`), aligned `controlPlane.ts` ASPM gap posture scoring, fixed `rag-it-instruction-override` false positives on Italian clinical/business prose, and added Next.js `wrapRouteHandler` post-auth wrapper.
+- **Invariants**: Never use predictable fallback secrets; never call DNS-resolving IP parsers on untrusted headers; keep all hot-path counters/wallets strictly per-instance in-memory (`< 0.1 ms`, zero external DB/Redis).
+
 ## 2027-01-01 — Runtime Version Fingerprinting in Heartbeats (`v1.0.1`)
 - **Context**: Cloud AI Threat Intelligence (CISA KEV) needed exact framework/container versions to avoid raising false-positive `PARTIAL` warnings on CVEs already patched in newer runtimes (e.g. Spring Boot 4.1.1 / Tomcat 11.x).
 - **Decision**: Enriched heartbeat `runtime` field with zero-dependency runtime details (`java-spring-boot (Spring Boot X; Apache Tomcat/Y; Java Z)` via reflection in `ControlPlaneManager.java` and `nextjs-typescript (Node X; runtime)` in `packages/nextjs/src/controlPlane.ts`). Changed Maven Central `waitUntil` to `validated` for faster CI releases.

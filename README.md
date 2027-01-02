@@ -50,7 +50,7 @@ OpenShield runs **inside your application boundary** in microseconds (`O(1)` loc
 <dependency>
     <groupId>cloud.openshield</groupId>
     <artifactId>openshield-spring-boot-starter</artifactId>
-    <version>1.0.1</version>
+    <version>1.1.0</version>
 </dependency>
 ```
 
@@ -63,6 +63,9 @@ openshield:
   enabled: true
   mode: ${OPENSHIELD_MODE:observe} # Start in observe, hot-swap or switch to enforce
   ip-strategy: rightmost_forwarded_for
+  max-trusted-proxy-hops: 2        # Peels internal load-balancer hops (RFC 1918 / loopback by default)
+  # trusted-proxies:               # Optional explicit reverse-proxy CIDRs
+  #   - 10.0.0.0/8
   trusted-roles:
     - ROLE_DOCTOR
     - ROLE_ADMIN
@@ -90,7 +93,7 @@ openshield:
 npm install @open-shield/nextjs
 
 # Or directly from GitHub Releases (zero auth required)
-npm install https://github.com/open-shield/open-shield/releases/download/v1.0.1/openshield-nextjs-1.0.1.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v1.1.0/openshield-nextjs-1.1.0.tgz
 ```
 
 ```ts

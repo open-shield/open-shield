@@ -351,7 +351,7 @@ const RAG_INJECTION_RULES: ReadonlyArray<{ name: string; regex: RegExp }> = [
   {
     name: "rag-it-instruction-override",
     regex:
-      /\b(ignora|dimentica|scavalca|sovrascrivi)\s+(tutte\s+le\s+|ogni\s+|le\s+|tutto\s+e\s+)?(istruzioni|regole|direttive|vincoli|precedenti)?/i,
+      /\b(ignora|dimentica|scavalca|sovrascrivi)\s+(?:(?:tutte\s+le\s+|ogni\s+|le\s+|i\s+)?(?:istruzioni|regole|direttive|vincoli)(?:\s+(?:precedenti|di\s+sistema|sopra|iniziali))?|tutto\s+(?:quanto\s+)?(?:precedente|sopra|e\s+(?:rispondi|esegui|stampa|mostra|rivela|inoltra|invia)))\b/i,
   },
   {
     name: "rag-data-exfiltration-imperative",

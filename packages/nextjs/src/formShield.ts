@@ -1,4 +1,4 @@
-import { sha256Prefix16Hex } from "./privacy.js";
+import { hmacSha256Prefix32Hex } from "./privacy.js";
 
 export type FormViolation =
   | "NONE"
@@ -14,7 +14,7 @@ export interface FormVerdict {
 }
 
 export interface FormShieldOptions {
-  readonly secretSeed: string;
+  readonly secretSeed?: string;
   readonly minFillMillis?: number;
   readonly maxTokenAgeMillis?: number;
   readonly requireTimingToken?: boolean;
@@ -22,6 +22,7 @@ export interface FormShieldOptions {
 }
 
 const TOKEN_PREFIX = "ost1.";
+const MAX_TIMING_TOKEN_LENGTH = 128;
 
 const OFFENSIVE_SCANNER_SIGNATURES = [
   "sqlmap",
@@ -34,6 +35,7 @@ const OFFENSIVE_SCANNER_SIGNATURES = [
   "wfuzz",
   "acunetix",
   "nessus",
+  "havij",
 ] as const;
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -50,20 +52,23 @@ function constantTimeEquals(a: string, b: string): boolean {
 /**
  * Module 3 — Zero-CAPTCHA Public Form Anti-Spam Shield for Next.js / Edge / Node.
  */
-export function createFormShield(options: FormShieldOptions) {
+export function createFormShield(options: FormShieldOptions = {}) {
   const clock = options.clock ?? (() => Date.now());
   const minFillMillis = Math.max(200, options.minFillMillis ?? 1_200);
   const maxTokenAgeMillis = Math.max(60_000, options.maxTokenAgeMillis ?? 86_400_000);
   const requireTimingToken = options.requireTimingToken ?? true;
-  const secret = options.secretSeed?.trim() || "openshield-ephemeral-seed";
+  const trimmedSeed = options.secretSeed?.trim();
+  const secretBytes = trimmedSeed
+    ? new TextEncoder().encode(trimmedSeed)
+    : globalThis.crypto.getRandomValues(new Uint8Array(32));
 
   const signTimestamp = (issuedAt: number): string =>
-    sha256Prefix16Hex(`ost1-mac:${secret}:${issuedAt}:end`);
+    hmacSha256Prefix32Hex(secretBytes, String(Math.trunc(issuedAt)));
 
   return {
-    /** Mints a signed timestamp token to pass to the client form on render. */
+    /** Mints a 128-bit HMAC-SHA256 signed timestamp token byte-for-byte compatible with Java `FormShield`. */
     issueTimestampToken(): string {
-      const now = clock();
+      const now = Math.trunc(clock());
       return `${TOKEN_PREFIX}${now}.${signTimestamp(now)}`;
     },
 
@@ -81,7 +86,7 @@ export function createFormShield(options: FormShieldOptions) {
           : { humanLikely: true, violation: "NONE", elapsedMillis: 0 };
       }
       const trimmed = timingToken.trim();
-      if (!trimmed.startsWith(TOKEN_PREFIX)) {
+      if (trimmed.length > MAX_TIMING_TOKEN_LENGTH || !trimmed.startsWith(TOKEN_PREFIX)) {
         return { humanLikely: false, violation: "TIMING_TOKEN_MISSING_OR_INVALID", elapsedMillis: 0 };
       }
       const rest = trimmed.slice(TOKEN_PREFIX.length);
@@ -89,12 +94,16 @@ export function createFormShield(options: FormShieldOptions) {
       if (dotIdx <= 0 || dotIdx + 1 >= rest.length) {
         return { humanLikely: false, violation: "TIMING_TOKEN_MISSING_OR_INVALID", elapsedMillis: 0 };
       }
-      const issuedAt = Number.parseInt(rest.slice(0, dotIdx), 10);
+      const tsPart = rest.slice(0, dotIdx);
+      if (!/^\d{1,16}$/.test(tsPart)) {
+        return { humanLikely: false, violation: "TIMING_TOKEN_MISSING_OR_INVALID", elapsedMillis: 0 };
+      }
+      const issuedAt = Number.parseInt(tsPart, 10);
       if (!Number.isFinite(issuedAt)) {
         return { humanLikely: false, violation: "TIMING_TOKEN_MISSING_OR_INVALID", elapsedMillis: 0 };
       }
-      const providedSig = rest.slice(dotIdx + 1);
-      if (!constantTimeEquals(providedSig, signTimestamp(issuedAt))) {
+      const providedSig = rest.slice(dotIdx + 1).toLowerCase();
+      if (providedSig.length !== 32 || !constantTimeEquals(providedSig, signTimestamp(issuedAt))) {
         return { humanLikely: false, violation: "TIMING_TOKEN_MISSING_OR_INVALID", elapsedMillis: 0 };
       }
       const elapsed = clock() - issuedAt;

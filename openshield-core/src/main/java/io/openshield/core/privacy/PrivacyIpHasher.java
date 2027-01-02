@@ -19,6 +19,8 @@ import java.util.HexFormat;
 public final class PrivacyIpHasher {
 
     private static final String FLEET_SEED_DOMAIN = "openshield-fleet-privacy-v1:";
+    public static final int MAX_TOKEN_FINGERPRINT_INPUT_LENGTH = 8192;
+    public static final int MAX_STORE_KEY_LENGTH = 256;
 
     private volatile String instanceSeed;
     private final boolean explicitSeedConfigured;
@@ -50,6 +52,47 @@ public final class PrivacyIpHasher {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest((FLEET_SEED_DOMAIN + hmacSecret.trim()).getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(hash, 0, 16);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm must be available in Java runtime", e);
+        }
+    }
+
+    /**
+     * Bounds any arbitrary untrusted map/set key to at most {@value #MAX_STORE_KEY_LENGTH} characters
+     * while preserving collision resistance via a 64-bit SHA-256 suffix when truncated.
+     */
+    public static String boundKey(String rawKey) {
+        if (rawKey == null) {
+            return "";
+        }
+        if (rawKey.length() <= MAX_STORE_KEY_LENGTH) {
+            return rawKey;
+        }
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(rawKey.getBytes(StandardCharsets.UTF_8));
+            return rawKey.substring(0, 208) + "#" + HexFormat.of().formatHex(hash, 0, 8);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm must be available in Java runtime", e);
+        }
+    }
+
+    /**
+     * Computes a non-reversible 128-bit (NIST SP 800-107 compliant) SHA-256 session token fingerprint
+     * ({@code sfp_<32hex>}), byte-for-byte identical to TypeScript's {@code fingerprintToken(rawToken)}.
+     */
+    public static String fingerprintToken(String rawToken) {
+        if (rawToken == null) {
+            return null;
+        }
+        String trimmed = rawToken.trim();
+        if (trimmed.isEmpty() || trimmed.length() > MAX_TOKEN_FINGERPRINT_INPUT_LENGTH) {
+            return null;
+        }
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(trimmed.getBytes(StandardCharsets.UTF_8));
+            return "sfp_" + HexFormat.of().formatHex(hash, 0, 16);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 algorithm must be available in Java runtime", e);
         }

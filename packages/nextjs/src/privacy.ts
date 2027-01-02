@@ -17,8 +17,7 @@ function rotr(x: number, n: number): number {
   return (x >>> n) | (x << (32 - n));
 }
 
-function sha256Words(input: string): Uint32Array {
-  const bytes = new TextEncoder().encode(input);
+function sha256WordsFromBytes(bytes: Uint8Array): Uint32Array {
   const bitLen = bytes.length * 8;
   const totalLen = (((bytes.length + 9 + 63) >> 6) << 6);
   const padded = new Uint8Array(totalLen);
@@ -74,6 +73,50 @@ function sha256Words(input: string): Uint32Array {
   }
 
   return new Uint32Array([h0, h1, h2, h3, h4, h5, h6, h7]);
+}
+
+function wordsToBytes(words: Uint32Array): Uint8Array {
+  const out = new Uint8Array(32);
+  const view = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) {
+    view.setUint32(i * 4, words[i]!, false);
+  }
+  return out;
+}
+
+function sha256Words(input: string): Uint32Array {
+  return sha256WordsFromBytes(new TextEncoder().encode(input));
+}
+
+/**
+ * Pure synchronous RFC 2104 HMAC-SHA256 (first 16 bytes = 32 hex chars),
+ * byte-for-byte identical to Java's `Mac.getInstance("HmacSHA256")` 16-byte prefix.
+ */
+export function hmacSha256Prefix32Hex(keyBytes: Uint8Array, message: string): string {
+  const blockKey = new Uint8Array(64);
+  if (keyBytes.length > 64) {
+    blockKey.set(wordsToBytes(sha256WordsFromBytes(keyBytes)));
+  } else {
+    blockKey.set(keyBytes);
+  }
+
+  const msgBytes = new TextEncoder().encode(message);
+  const inner = new Uint8Array(64 + msgBytes.length);
+  const outer = new Uint8Array(64 + 32);
+  for (let i = 0; i < 64; i++) {
+    inner[i] = blockKey[i]! ^ 0x36;
+    outer[i] = blockKey[i]! ^ 0x5c;
+  }
+  inner.set(msgBytes, 64);
+  outer.set(wordsToBytes(sha256WordsFromBytes(inner)), 64);
+
+  const words = sha256WordsFromBytes(outer);
+  return (
+    words[0]!.toString(16).padStart(8, "0") +
+    words[1]!.toString(16).padStart(8, "0") +
+    words[2]!.toString(16).padStart(8, "0") +
+    words[3]!.toString(16).padStart(8, "0")
+  );
 }
 
 export function sha256Prefix16Hex(input: string): string {

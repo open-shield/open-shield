@@ -6,6 +6,8 @@ export interface CspReportGuardOptions {
   readonly maxGlobalReportsPerMinute?: number;
   readonly maxTrackedIps?: number;
   readonly ipStrategy?: IpResolutionStrategy;
+  readonly trustedProxies?: readonly string[];
+  readonly maxTrustedProxyHops?: number;
   readonly clock?: () => number;
 }
 
@@ -26,7 +28,10 @@ export function createCspReportGuard(options: CspReportGuardOptions = {}) {
   return {
     shouldAcceptReport(request: Request): boolean {
       const now = clock();
-      const clientIp = resolveTrustedClientIp(request.headers, ipStrategy);
+      const clientIp = resolveTrustedClientIp(request.headers, ipStrategy, null, {
+        trustedProxies: options.trustedProxies,
+        maxTrustedProxyHops: options.maxTrustedProxyHops,
+      });
       const ipDecision = perIpCounter.tryAcquire(`csp:${clientIp}`, perIpLimit, 1, now);
       if (!ipDecision.allowed) {
         return false;
