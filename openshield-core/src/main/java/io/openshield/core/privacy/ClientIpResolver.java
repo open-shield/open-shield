@@ -2,18 +2,19 @@ package io.openshield.core.privacy;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Zero-dependency, zero-DNS literal IPv4/IPv6 normalizer and CIDR-aware trusted-proxy client IP resolver.
+ * Zero-dependency, zero-DNS literal IPv4/IPv6 normalizer (RFC 5952 canonical output) and
+ * fail-closed CIDR-aware trusted-proxy client IP resolver.
  * <ul>
  *   <li>Never invokes {@code InetAddress.getByName}, eliminating blocking reverse/forward DNS DoS vectors.</li>
  *   <li>Strips ephemeral ports ({@code 203.0.113.10:54321}, {@code [2001:db8::1]:54321}) and IPv6 zone IDs.</li>
- *   <li>Canonicalizes IPv4-mapped IPv6 literals ({@code ::ffff:203.0.113.10} -&gt; {@code 203.0.113.10}) so dual-stack
- *       listeners never split quarantine or allowlist buckets.</li>
- *   <li>Rejects {@code X-Forwarded-For} and {@code CF-Connecting-IP} completely when the direct TCP peer is not
- *       within {@code trustedProxies} (or Cloudflare CIDRs in {@code CLOUDFLARE} mode), and peels trusted internal
- *       load-balancer hops right-to-left up to {@code maxTrustedProxyHops}.</li>
+ *   <li>Canonicalizes IPv6 addresses per RFC 5952 §4 and IPv4-mapped IPv6 literals ({@code ::ffff:203.0.113.10}
+ *       -&gt; {@code 203.0.113.10}) so equivalent representations always hash and bucket identically.</li>
+ *   <li>Fails closed when {@code directPeerIp} is {@code null}, blank, or unparseable, and rejects
+ *       {@code X-Forwarded-For} / {@code CF-Connecting-IP} whenever the direct TCP peer is outside
+ *       {@code trustedProxies} (or Cloudflare CIDRs in {@code CLOUDFLARE} mode).</li>
  * </ul>
  */
 public final class ClientIpResolver {
@@ -92,29 +93,40 @@ public final class ClientIpResolver {
 
     private final Strategy strategy;
     private final List<CidrBlock> trustedBlocks;
+    private final boolean usingDefaultTrustedProxies;
     private final int maxTrustedProxyHops;
+    private final LongAdder invalidPeerFallbacks = new LongAdder();
+    private final LongAdder trustedProxyMatches = new LongAdder();
 
     public ClientIpResolver(Strategy strategy, List<String> customTrustedProxies, int maxTrustedProxyHops) {
         this.strategy = (strategy == null) ? Strategy.RIGHTMOST_FORWARDED_FOR : strategy;
         this.maxTrustedProxyHops = Math.max(1, Math.min(16, maxTrustedProxyHops <= 0 ? 2 : maxTrustedProxyHops));
         if (customTrustedProxies != null && !customTrustedProxies.isEmpty()) {
             this.trustedBlocks = compileCidrs(customTrustedProxies);
+            this.usingDefaultTrustedProxies = false;
         } else {
             this.trustedBlocks = DEFAULT_TRUSTED_BLOCKS;
+            this.usingDefaultTrustedProxies = true;
         }
     }
 
     public String resolve(String xForwardedFor, String cfConnectingIp, String directPeerIp) {
         ParsedIp parsedPeer = parseLiteralIp(directPeerIp);
-        if (strategy == Strategy.DIRECT) {
-            return (parsedPeer != null) ? parsedPeer.canonical() : "unknown";
+        if (parsedPeer == null) {
+            // Fail-closed: if the direct TCP peer cannot be parsed as a valid IP literal,
+            // never trust spoofable X-Forwarded-For / CF-Connecting-IP headers.
+            invalidPeerFallbacks.increment();
+            return "unknown";
         }
-
-        // Peer Trust Gate: when the direct TCP peer IP is known and is NOT a trusted proxy
-        // (nor a Cloudflare edge node in CLOUDFLARE mode), ignore all spoofable forwarding headers!
-        if (parsedPeer != null && !isTrustedPeer(parsedPeer.bytes())) {
+        if (strategy == Strategy.DIRECT) {
             return parsedPeer.canonical();
         }
+
+        // Peer Trust Gate: ignore all forwarding headers when the direct TCP peer is NOT a trusted proxy.
+        if (!isTrustedPeer(parsedPeer.bytes())) {
+            return parsedPeer.canonical();
+        }
+        trustedProxyMatches.increment();
 
         if (strategy == Strategy.CLOUDFLARE) {
             ParsedIp cf = parseLiteralIp(cfConnectingIp);
@@ -130,7 +142,7 @@ public final class ClientIpResolver {
             for (int i = hops.length - 1; i >= 0; i--) {
                 ParsedIp candidate = parseLiteralIp(hops[i]);
                 if (candidate == null) {
-                    // Stop peeling on malformed hop rather than skipping past untrusted garbage
+                    // Stop peeling on malformed hop rather than skipping past untrusted garbage.
                     break;
                 }
                 if (skippedTrusted < maxTrustedProxyHops && isTrustedHop(candidate.bytes())) {
@@ -145,11 +157,24 @@ public final class ClientIpResolver {
             }
         }
 
-        return (parsedPeer != null) ? parsedPeer.canonical() : "unknown";
+        return parsedPeer.canonical();
+    }
+
+    public boolean isUsingDefaultTrustedProxies() {
+        return usingDefaultTrustedProxies;
+    }
+
+    public long invalidPeerFallbacks() {
+        return invalidPeerFallbacks.sum();
+    }
+
+    public long trustedProxyMatches() {
+        return trustedProxyMatches.sum();
     }
 
     /**
-     * Strictly validates, strips ports/brackets/zone-ids, and canonicalizes an IPv4 or IPv6 literal.
+     * Strictly validates, strips ports/brackets/zone-ids, and canonicalizes an IPv4 or IPv6 literal
+     * (RFC 5952 §4 for IPv6, decimal dotted-quad for IPv4 and IPv4-mapped IPv6).
      * Returns {@code null} if invalid.
      */
     public static String normalizeIpLiteral(String raw) {
@@ -272,7 +297,61 @@ public final class ClientIpResolver {
             byte[] v4 = new byte[]{v6[12], v6[13], v6[14], v6[15]};
             return new ParsedIp(v4, formatIpv4(v4));
         }
-        return new ParsedIp(v6, s.toLowerCase(Locale.ROOT));
+        return new ParsedIp(v6, formatIpv6Canonical(v6));
+    }
+
+    /**
+     * Serializes a 16-byte IPv6 address into canonical RFC 5952 §4 text form:
+     * lowercase hexadecimal, leading zeros suppressed per group, and the leftmost
+     * longest contiguous run of two or more all-zero 16-bit groups compressed to {@code ::}.
+     */
+    static String formatIpv6Canonical(byte[] b) {
+        int[] groups = new int[8];
+        for (int i = 0; i < 8; i++) {
+            groups[i] = ((b[i * 2] & 0xFF) << 8) | (b[i * 2 + 1] & 0xFF);
+        }
+
+        int bestStart = -1;
+        int bestLen = 0;
+        int runStart = -1;
+        int runLen = 0;
+        for (int i = 0; i < 8; i++) {
+            if (groups[i] == 0) {
+                if (runStart < 0) {
+                    runStart = i;
+                    runLen = 1;
+                } else {
+                    runLen++;
+                }
+                if (runLen > bestLen) {
+                    bestStart = runStart;
+                    bestLen = runLen;
+                }
+            } else {
+                runStart = -1;
+                runLen = 0;
+            }
+        }
+        if (bestLen < 2) {
+            bestStart = -1;
+            bestLen = 0;
+        }
+
+        StringBuilder sb = new StringBuilder(39);
+        int i = 0;
+        while (i < 8) {
+            if (i == bestStart) {
+                sb.append("::");
+                i += bestLen;
+                continue;
+            }
+            if (i > 0 && i != bestStart + bestLen) {
+                sb.append(':');
+            }
+            sb.append(Integer.toHexString(groups[i]));
+            i++;
+        }
+        return sb.toString();
     }
 
     private static boolean isValidPort(String portStr) {

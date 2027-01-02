@@ -1,0 +1,112 @@
+{
+  "schemaVersion": "1.2.0",
+  "ipNormalization": [
+    { "input": "203.0.113.10", "expected": "203.0.113.10" },
+    { "input": "203.0.113.10:54321", "expected": "203.0.113.10" },
+    { "input": "::ffff:203.0.113.10", "expected": "203.0.113.10" },
+    { "input": "[::ffff:203.0.113.10]:8443", "expected": "203.0.113.10" },
+    { "input": "0:0:0:0:0:ffff:cb00:710a", "expected": "203.0.113.10" },
+    { "input": "2001:0db8:0000:0000:0000:0000:0000:0001", "expected": "2001:db8::1" },
+    { "input": "2001:DB8::0001", "expected": "2001:db8::1" },
+    { "input": "[2001:db8:0:0::1]:443", "expected": "2001:db8::1" },
+    { "input": "2001:db8::1%eth0", "expected": "2001:db8::1" },
+    { "input": "2001:db8:0:1:1:1:1:1", "expected": "2001:db8:0:1:1:1:1:1" },
+    { "input": "2001:0:0:1:0:0:0:1", "expected": "2001:0:0:1::1" },
+    { "input": "2001:db8:0:0:1:0:0:1", "expected": "2001:db8::1:0:0:1" },
+    { "input": "0:0:0:0:0:0:0:0", "expected": "::" },
+    { "input": "0000:0000:0000:0000:0000:0000:0000:0001", "expected": "::1" },
+    { "input": "not-an-ip", "expected": null },
+    { "input": "127.0.0.1:99999", "expected": null },
+    { "input": "01.2.3.4", "expected": null },
+    { "input": "2001:db8:::1", "expected": null },
+    { "input": "", "expected": null }
+  ],
+  "proxyResolution": [
+    {
+      "name": "trusted-peer-peels-internal-hop-and-strips-port",
+      "strategy": "rightmost_forwarded_for",
+      "maxHops": 2,
+      "directPeer": "10.0.0.5:443",
+      "xff": "1.2.3.4, 203.0.113.42:54321, 10.128.0.2:8080",
+      "cfConnectingIp": null,
+      "expected": "203.0.113.42"
+    },
+    {
+      "name": "untrusted-public-peer-rejects-spoofed-xff",
+      "strategy": "rightmost_forwarded_for",
+      "maxHops": 2,
+      "directPeer": "198.51.100.99:61100",
+      "xff": "1.2.3.4, 203.0.113.42",
+      "cfConnectingIp": null,
+      "expected": "198.51.100.99"
+    },
+    {
+      "name": "unparseable-direct-peer-fails-closed",
+      "strategy": "rightmost_forwarded_for",
+      "maxHops": 2,
+      "directPeer": "spoofed-host.evil",
+      "xff": "203.0.113.42",
+      "cfConnectingIp": "203.0.113.42",
+      "expected": "unknown"
+    },
+    {
+      "name": "cloudflare-edge-peer-canonicalizes-ipv6-client",
+      "strategy": "cloudflare",
+      "maxHops": 2,
+      "directPeer": "173.245.48.10",
+      "xff": "1.2.3.4",
+      "cfConnectingIp": "2001:0db8:0000:0000::0009",
+      "expected": "2001:db8::9"
+    },
+    {
+      "name": "untrusted-peer-in-cloudflare-mode-rejects-cf-header",
+      "strategy": "cloudflare",
+      "maxHops": 2,
+      "directPeer": "198.51.100.88",
+      "xff": "203.0.113.7",
+      "cfConnectingIp": "203.0.113.7",
+      "expected": "198.51.100.88"
+    },
+    {
+      "name": "max-hops-limits-peeling-depth",
+      "strategy": "rightmost_forwarded_for",
+      "maxHops": 1,
+      "directPeer": "127.0.0.1",
+      "xff": "203.0.113.10, 10.0.0.2, 10.0.0.3",
+      "cfConnectingIp": null,
+      "expected": "10.0.0.2"
+    }
+  ],
+  "boundKeys": [
+    {
+      "input": "short_actor_123",
+      "expected": "short_actor_123"
+    },
+    {
+      "input": "tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_doctor_alpha",
+      "expected": "tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital#93b1cf2f62647330"
+    },
+    {
+      "input": "tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_doctor_beta",
+      "expected": "tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital_tenant_eu_hospital#8b5c9b5c64c122c4"
+    }
+  ],
+  "sessionFingerprints": [
+    {
+      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJkb2MtMTIzIn0.sig",
+      "expected": "sfp_b19cb66ec8085a02cf5d8bc414eeab71"
+    }
+  ],
+  "formShieldToken": {
+    "secretSeed": "conformance-form-seed",
+    "issuedAtMillis": 1798800000000,
+    "expectedToken": "ost1.1798800000000.e97031af449c7e23d54ce3a7679e9883"
+  },
+  "controlPlaneResponseHmac": {
+    "secret": "conformance-sync-secret",
+    "epochSeconds": 1798800000,
+    "projectId": "MedFlow-Prod",
+    "body": "{\"accepted\":true,\"projectId\":\"medflow-prod\",\"policyVersion\":42,\"desiredPolicy\":{\"mode\":\"enforce\"}}",
+    "expectedSignature": "sha256=c82c436704fd384749005a8b0f711cb7a8f36c7b81f493ab21f38191b0b3d6d1"
+  }
+}

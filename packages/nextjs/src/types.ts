@@ -59,6 +59,22 @@ export interface IpResolutionOptions {
   readonly trustedProxies?: readonly string[];
   /** Maximum number of trusted internal proxy hops peeled right-to-left from `X-Forwarded-For` (1–16, default 2). */
   readonly maxTrustedProxyHops?: number;
+  /**
+   * When `true` (e.g. custom Node.js HTTP server providing `req.socket.remoteAddress`), fail closed
+   * to `"unknown"` whenever `directFallback` is missing or unparseable instead of trusting forwarding headers.
+   * Defaults to `false` for Next.js Edge / Web Fetch API runtimes where TCP peer IP is unavailable.
+   */
+  readonly requireTrustedPeer?: boolean;
+}
+
+export interface EngineHealthMetrics {
+  readonly storeEvictions: number;
+  readonly storeExpiredEvictions: number;
+  readonly storeCapacitySheds: number;
+  readonly invalidPeerFallbacks: number;
+  readonly duplicateSettlementsIgnored: number;
+  readonly syncFailures: number;
+  readonly invalidResponseSignatures: number;
 }
 
 export interface TierQuotaConfig {
@@ -140,6 +156,7 @@ export interface NextShieldOptions {
   readonly ipStrategy?: IpResolutionStrategy;
   readonly trustedProxies?: readonly string[];
   readonly maxTrustedProxyHops?: number;
+  readonly requireTrustedPeer?: boolean;
   readonly deferIpQuarantineToPostAuth?: boolean;
   readonly extractSessionFingerprint?: (request: Request) => string | null;
   readonly maxTrackedActors?: number;

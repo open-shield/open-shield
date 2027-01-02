@@ -11,7 +11,7 @@ description: >-
 
 # OpenShield Rings 1–4 Runtime Defense & Parity Guide
 
-OpenShield executes **inside the application boundary** in `< 0.1 ms` (`O(1)` lock-free bounded memory, zero external DB/Redis on the hot path) with strict functional parity across Java 21+ (`openshield-core` + `openshield-spring-boot-starter`) and TypeScript (`@open-shield/nextjs`).
+OpenShield executes **inside the application boundary** in `< 0.1 ms` (bounded memory, amortized `O(1)` hot path with zero external DB/Redis) with strict functional parity across Java 21+ (`openshield-core` + `openshield-spring-boot-starter`) and TypeScript (`@open-shield/nextjs`), verified by shared cross-language conformance vectors (`spec/conformance-vectors.json`).
 
 For the full Java <-> TypeScript file mapping, `BlockReason` catalog, and ring-by-ring parameter defaults, see [references/parity-and-rings-matrix.md](./references/parity-and-rings-matrix.md).
 
@@ -20,10 +20,10 @@ For the full Java <-> TypeScript file mapping, `BlockReason` catalog, and ring-b
 ## 1. Core Invariants Across Rings 1–4
 
 1. **Bounded Memory (`BoundedTtlStore` & Input Ceilings)**:
-   - Every in-memory counter/map (`SlidingWindowCounter`, `TokenBucketStore`, `QuarantineRegistry`, `RevokedSessionStore`, `DistinctResourceTracker`, `BolaGuard`, `AiWalletShield`) MUST enforce hard max-capacity eviction + bounded lazy TTL cleanup, `256`-char collision-resistant key bounding (`SHA-256` suffix), and a `4096`-char `rawPath` ceiling (`excessive-path-length`). All counters and budgets are strictly **per-instance in-memory** (`< 0.1 ms`, zero hot-path Redis/DB).
+   - Every in-memory counter/map (`SlidingWindowCounter`, `TokenBucketStore`, `QuarantineRegistry`, `RevokedSessionStore`, `DistinctResourceTracker`, `BolaGuard`, `AiWalletShield`) MUST enforce strict capacity bounds (`map.size() <= maxEntries` via atomic slot reservation + lock-free existing-key fast path in Java; FIFO bounded eviction in TS), `256`-char collision-resistant SHA-256 key bounding (`PrivacyIpHasher.boundKey` / `boundStoreKey` everywhere including `aiShield.ts` & `bolaShield.ts`), and a `4096`-char `rawPath` ceiling (`excessive-path-length`). All counters and budgets are strictly **per-instance in-memory** (`< 0.1 ms`, zero hot-path Redis/DB).
 2. **Ring 1 — Pre-Auth Perimeter, Trusted Proxy CIDRs & Double-Decoded Traversal**:
    - Runs **before** authentication/SSR (`OpenShieldFilter` in Spring; `wrapProxy` in Next.js) and drops revoked `sfp_<32hex>` Bearer fingerprints (`128`-bit NIST SP 800-107 SHA-256, `8 KiB` header cap).
-   - `ClientIpResolver` / `resolveTrustedClientIp` parses IPv4/IPv6 literals in binary with **zero DNS lookups**, strips `:port` and zone IDs, canonicalizes `::ffff:IPv4`, rejects forwarding headers from untrusted public direct peers, and peels `trustedProxies` CIDRs right-to-left up to `maxTrustedProxyHops`.
+   - `ClientIpResolver` / `resolveTrustedClientIp` parses IPv4/IPv6 literals in binary with **zero DNS lookups**, strips `:port` and zone IDs, canonicalizes IPv6 per **RFC 5952 §4** and `::ffff:IPv4` -> IPv4, fails closed on unparseable direct peers (and on `null` peers in Java Servlet or TS `requireTrustedPeer: true`), rejects forwarding headers from untrusted public peers, and peels `trustedProxies` CIDRs right-to-left up to `maxTrustedProxyHops`.
    - Double-URL-decodes paths (`%252e%252e` -> `..`) before matching honeypots (`/.env`, `/.git/*`, `/wp-login.php`, `/actuator/heapdump`, `*.sql`) and traversal traps.
    - Progressive auto-quarantine escalates `4x` on repeated enumeration (`401/403/404` thresholds).
 3. **Ring 2 — Shared-Wi-Fi NAT Immunity & Surgical Session DLP**:
@@ -39,13 +39,15 @@ For the full Java <-> TypeScript file mapping, `BlockReason` catalog, and ring-b
 6. **Ring 4 — Bidirectional AI Pipeline & Denial-of-Wallet**:
    - **Inbound (`AiPromptShield` + `AiRagSanitizer`)**: Strips invisible Unicode Tag characters (`U+E0000..U+E007F` ASCII smuggling), detects EN/IT jailbreaks & special-token breakouts, sanitizes untrusted RAG chunks, and wraps untrusted context in Spotlighting delimiters.
    - **Outbound (`AiOutputRedactor` + `AiCanaryGuard`)**: Redacts leaked PII/secrets across both full responses and chunked SSE streams (sliding overlap buffer across chunk boundaries!) and halts exfiltration immediately if an injected canary token (`AiCanaryGuard`) appears in model output.
-   - **Budget (`AiWalletShield`)**: Atomic micro-currency (`1 EUR/USD = 1_000_000 micros`) per-actor and global daily circuit breakers.
+   - **Budget (`AiWalletShield`)**: Atomic micro-currency (`1 EUR/USD = 1_000_000 micros`) per-actor and global daily circuit breakers with unique `reservationId` handles (`RESERVED -> SETTLED | RELEASED`, 30-min default TTL), atomic `settleReservation` / `releaseReservation` idempotency, and `GlobalDayState` UTC midnight isolation.
 
 ---
 
 ## 2. Critical Pitfalls
 
-- **X-Forwarded-For & Proxy Trust**: Never invoke `InetAddress.getByName` (DNS DoS risk) and never accept `X-Forwarded-For` or `CF-Connecting-IP` when the direct TCP peer IP is outside `trustedProxies` / Cloudflare CIDRs. Always strip `:port` and canonicalize `::ffff:IPv4`.
+- **X-Forwarded-For & Proxy Trust**: Never invoke `InetAddress.getByName` (DNS DoS risk), always canonicalize IPv6 per RFC 5952 §4 and `::ffff:IPv4`, fail closed on invalid peers (Java fails closed on `null` too; TS allows `null` only for Edge Fetch API unless `requireTrustedPeer: true`), and document explicit `trustedProxies` CIDRs in multi-tenant VPC/Kubernetes clusters.
+- **No Plain `.slice()` Key Truncation**: Never truncate `actorId`/`resourceId` with `.slice(0, N)` before store lookup (prefix collision risk); always use `PrivacyIpHasher.boundKey()` / `boundStoreKey()`.
+- **Idempotent AI Wallet Settlements**: Always reconcile LLM usage via `settleReservation(reservationId, ...)` or `releaseReservation(reservationId)` (never rely on deprecated `settleActualUsage`), so duplicate callbacks/retries or cross-midnight finishes cannot double-refund or corrupt next-day totals.
 - **No Predictable Crypto Fallbacks & Regex Optional-Tail Traps**: Never fall back to static strings when a secret seed is omitted (use 256-bit CSPRNG), and never leave all post-verb groups optional (`?`) in prompt/RAG regexes (causes false positives on natural prose like Italian *"dimentica "* / *"ignora "*).
 - **SSE Chunk Boundary Splits**: When modifying `AiOutputRedactor` or `aiPipeline.ts` streaming redaction, always keep the trailing lookbehind buffer so PII/canary tokens split across two SSE chunks cannot slip through.
 - **Observe vs Enforce**: In `OBSERVE` mode, threats (including remote Sentinel `quarantinedActorHashes` and `temporaryRouteRules` -> `SENTINEL_ROUTE_THROTTLE`) MUST record metrics and emit `SecurityEvent` (`enforced = false`) without blocking the request or revoking sessions.

@@ -1,7 +1,9 @@
 import {
   ShieldEngine,
+  boundStoreKey,
   extractBearerFingerprint,
   fingerprintToken,
+  invalidPeerFallbackCount,
   normalizeIpLiteral,
   resolveTrustedClientIp,
 } from "./engine.js";
@@ -20,8 +22,10 @@ export * from "./bolaShield.js";
 export * from "./controlPlane.js";
 export {
   ShieldEngine,
+  boundStoreKey,
   extractBearerFingerprint,
   fingerprintToken,
+  invalidPeerFallbackCount,
   normalizeIpLiteral,
   resolveTrustedClientIp,
 };
@@ -135,6 +139,7 @@ export function createNextShield(options: NextShieldOptions = {}) {
   const ipOptions = {
     trustedProxies: options.trustedProxies,
     maxTrustedProxyHops: options.maxTrustedProxyHops,
+    requireTrustedPeer: options.requireTrustedPeer,
   };
   const deferIpQuarantine = options.deferIpQuarantineToPostAuth ?? false;
   const resolveSessionFp = (request: Request): string | null =>

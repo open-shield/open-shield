@@ -17,6 +17,8 @@ import io.openshield.core.form.FormShield;
 import io.openshield.core.telemetry.CompromisedSessionHandler;
 import io.openshield.core.telemetry.SecurityEventSink;
 import jakarta.servlet.DispatcherType;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -47,6 +49,7 @@ import java.util.Optional;
 @EnableConfigurationProperties(OpenShieldProperties.class)
 public class OpenShieldAutoConfiguration {
 
+    private static final Logger log = LoggerFactory.getLogger(OpenShieldAutoConfiguration.class);
     public static final int FILTER_ORDER = Ordered.HIGHEST_PRECEDENCE + 20;
 
     @Bean
@@ -64,11 +67,21 @@ public class OpenShieldAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(TrustedClientIpResolver.class)
     public TrustedClientIpResolver openShieldClientIpResolver(OpenShieldProperties properties) {
-        return new TrustedClientIpResolver(
+        TrustedClientIpResolver resolver = new TrustedClientIpResolver(
                 properties.getIpStrategy(),
                 properties.getTrustedProxies(),
                 properties.getMaxTrustedProxyHops()
         );
+        if (properties.getIpStrategy() != IpResolutionStrategy.DIRECT_REMOTE_ADDR
+                && resolver.isUsingDefaultTrustedProxies()) {
+            log.info(
+                    "[OpenShield] Client IP resolver is using default RFC 1918/loopback/link-local/CGNAT trusted-proxy CIDRs (strategy={}, maxHops={}). "
+                            + "In multi-tenant VPC or Kubernetes clusters, configure explicit openshield.trusted-proxies CIDRs for your ingress/load balancer.",
+                    properties.getIpStrategy(),
+                    properties.getMaxTrustedProxyHops()
+            );
+        }
+        return resolver;
     }
 
     @Bean
@@ -195,7 +208,8 @@ public class OpenShieldAutoConfiguration {
                 cp.getProjectId(),
                 cp.getApiKey(),
                 cp.getHmacSecret(),
-                cp.isAllowInsecureHttp()
+                cp.isAllowInsecureHttp(),
+                cp.isRequireSignedResponses()
         );
     }
 

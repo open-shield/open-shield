@@ -74,4 +74,12 @@ public final class DistinctResourceTracker {
     public void reset(String actorKey) {
         store.remove(actorKey);
     }
+
+    public long expiredEvictions() {
+        return store.expiredEvictions();
+    }
+
+    public long capacityShedEvictions() {
+        return store.capacityShedEvictions();
+    }
 }

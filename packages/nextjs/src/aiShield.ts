@@ -1,4 +1,4 @@
-import { BoundedTtlStore } from "./engine.js";
+import { BoundedTtlStore, boundStoreKey } from "./engine.js";
 
 export type PromptThreatType =
   | "NONE"
@@ -142,22 +142,51 @@ export interface AiWalletShieldOptions {
   readonly maxActorDailyMicros: number;
   readonly maxGlobalDailyMicros: number;
   readonly maxTrackedActors?: number;
+  /** Pending reservation TTL in milliseconds (default 30 minutes = 1,800,000 ms). */
+  readonly reservationTtlMs?: number;
   readonly clock?: () => number;
 }
 
 const DAILY_ACTOR_TTL_MS = 90_000_000;
-const MAX_WALLET_ACTOR_ID_LEN = 256;
+const DEFAULT_RESERVATION_TTL_MS = 1_800_000;
+
+interface GlobalDayState {
+  readonly utcDay: string;
+  spentMicros: number;
+}
+
+interface ActorDayCounter {
+  spentMicros: number;
+}
+
+interface PendingReservation {
+  readonly reservationId: string;
+  readonly globalState: GlobalDayState;
+  readonly actorCounter: ActorDayCounter;
+  readonly reservedMicros: number;
+  state: "RESERVED" | "SETTLED" | "RELEASED";
+}
 
 function normalizeWalletActor(actorId: string | null | undefined): string {
   const trimmed = actorId?.trim();
   if (!trimmed) return "anonymous";
-  return trimmed.length <= MAX_WALLET_ACTOR_ID_LEN
-    ? trimmed
-    : trimmed.slice(0, MAX_WALLET_ACTOR_ID_LEN);
+  return boundStoreKey(trimmed);
+}
+
+function generateReservationId(): string {
+  const bytes = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(bytes);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return `res_${hex}`;
 }
 
 /**
  * Module 4B — AI Wallet & Denial-of-Wallet Circuit Breaker (micro-currency precision, bounded RAM).
+ * Since v1.2.0, reservations issue unique `reservationId` handles (`RESERVED -> SETTLED | RELEASED`)
+ * bound to their originating UTC day bucket for strict idempotency and cross-midnight safety.
  */
 export function createAiWalletShield(options: AiWalletShieldOptions) {
   const clock = options.clock ?? (() => Date.now());
@@ -165,20 +194,25 @@ export function createAiWalletShield(options: AiWalletShieldOptions) {
   const outRate = Math.max(1, options.outputMicrosPerMillionTokens);
   const maxActor = Math.max(1_000, options.maxActorDailyMicros);
   const maxGlobal = Math.max(maxActor, options.maxGlobalDailyMicros);
-  const actorDailySpend = new BoundedTtlStore<number>(
-    Math.max(256, options.maxTrackedActors ?? 50_000),
-  );
+  const maxActors = Math.max(256, options.maxTrackedActors ?? 50_000);
+  const reservationTtlMs = Math.max(10_000, options.reservationTtlMs ?? DEFAULT_RESERVATION_TTL_MS);
 
-  let currentUtcDay = new Date(clock()).toISOString().slice(0, 10);
-  let globalSpentMicros = 0;
+  const actorDailySpend = new BoundedTtlStore<ActorDayCounter>(maxActors);
+  const activeReservations = new BoundedTtlStore<PendingReservation>(Math.max(1_024, maxActors));
 
-  const rotateDay = (nowMs: number): string => {
+  let globalDayState: GlobalDayState = {
+    utcDay: new Date(clock()).toISOString().slice(0, 10),
+    spentMicros: 0,
+  };
+  let rejectedReservationsCount = 0;
+  let duplicateOrExpiredSettlementsCount = 0;
+
+  const getOrRotateDayState = (nowMs: number): GlobalDayState => {
     const today = new Date(nowMs).toISOString().slice(0, 10);
-    if (today !== currentUtcDay) {
-      currentUtcDay = today;
-      globalSpentMicros = 0;
+    if (today !== globalDayState.utcDay) {
+      globalDayState = { utcDay: today, spentMicros: 0 };
     }
-    return today;
+    return globalDayState;
   };
 
   const estimateMicros = (inTokens: number, outTokens: number): number => {
@@ -191,51 +225,143 @@ export function createAiWalletShield(options: AiWalletShieldOptions) {
     estimateMicros,
 
     globalSpentTodayMicros(): number {
-      rotateDay(clock());
-      return globalSpentMicros;
+      return getOrRotateDayState(clock()).spentMicros;
     },
 
     maxGlobalDailyMicros(): number {
       return maxGlobal;
     },
 
+    rejectedReservations(): number {
+      return rejectedReservationsCount;
+    },
+
+    duplicateOrExpiredSettlementsIgnored(): number {
+      return duplicateOrExpiredSettlementsCount;
+    },
+
+    totalStoreEvictions(): number {
+      return actorDailySpend.totalEvictions() + activeReservations.totalEvictions();
+    },
+
     tryReserve(actorId: string, estimatedInputTokens: number, maxOutputTokens: number) {
       const nowMs = clock();
-      const today = rotateDay(nowMs);
-      const actorKey = `${today}:${normalizeWalletActor(actorId)}`;
-      const prevActor = actorDailySpend.get(actorKey, nowMs) ?? 0;
+      const dayState = getOrRotateDayState(nowMs);
+      const actorKey = `${dayState.utcDay}:${normalizeWalletActor(actorId)}`;
+      let actorCounter = actorDailySpend.get(actorKey, nowMs);
+      const prevActor = actorCounter?.spentMicros ?? 0;
       const costMicros = estimateMicros(estimatedInputTokens, maxOutputTokens);
 
-      if (globalSpentMicros + costMicros > maxGlobal) {
+      if (dayState.spentMicros + costMicros > maxGlobal) {
+        rejectedReservationsCount += 1;
         return {
           allowed: false as const,
           rejectReason: "GLOBAL_DAILY_KILL_SWITCH_TRIPPED" as const,
           reservedMicros: 0,
           actorSpentTodayMicros: prevActor,
-          globalSpentTodayMicros: globalSpentMicros,
+          globalSpentTodayMicros: dayState.spentMicros,
+          reservationId: null,
         };
       }
       if (prevActor + costMicros > maxActor) {
+        rejectedReservationsCount += 1;
         return {
           allowed: false as const,
           rejectReason: "ACTOR_DAILY_BUDGET_EXCEEDED" as const,
           reservedMicros: 0,
           actorSpentTodayMicros: prevActor,
-          globalSpentTodayMicros: globalSpentMicros,
+          globalSpentTodayMicros: dayState.spentMicros,
+          reservationId: null,
         };
       }
-      globalSpentMicros += costMicros;
-      const nextActor = prevActor + costMicros;
-      actorDailySpend.set(actorKey, nextActor, nowMs + DAILY_ACTOR_TTL_MS, nowMs);
+
+      dayState.spentMicros += costMicros;
+      if (!actorCounter) {
+        actorCounter = { spentMicros: 0 };
+      }
+      actorCounter.spentMicros += costMicros;
+      actorDailySpend.set(actorKey, actorCounter, nowMs + DAILY_ACTOR_TTL_MS, nowMs);
+
+      const reservationId = generateReservationId();
+      const pending: PendingReservation = {
+        reservationId,
+        globalState: dayState,
+        actorCounter,
+        reservedMicros: costMicros,
+        state: "RESERVED",
+      };
+      activeReservations.set(reservationId, pending, nowMs + reservationTtlMs, nowMs);
+
       return {
         allowed: true as const,
         rejectReason: "NONE" as const,
         reservedMicros: costMicros,
-        actorSpentTodayMicros: nextActor,
-        globalSpentTodayMicros: globalSpentMicros,
+        actorSpentTodayMicros: actorCounter.spentMicros,
+        globalSpentTodayMicros: dayState.spentMicros,
+        reservationId,
       };
     },
 
+    /**
+     * Atomically and idempotently settles actual LLM usage against a prior `tryReserve()` handle.
+     * Returns `true` when `RESERVED -> SETTLED` succeeded, or `false` (fail-safe no-op) if missing,
+     * expired, or already settled/released.
+     */
+    settleReservation(
+      reservationId: string | null | undefined,
+      actualInputTokens: number,
+      actualOutputTokens: number,
+    ): boolean {
+      const key = reservationId?.trim();
+      if (!key) {
+        duplicateOrExpiredSettlementsCount += 1;
+        return false;
+      }
+      const nowMs = clock();
+      const pending = activeReservations.get(key, nowMs);
+      if (!pending || pending.state !== "RESERVED") {
+        duplicateOrExpiredSettlementsCount += 1;
+        return false;
+      }
+      pending.state = "SETTLED";
+      activeReservations.delete(key);
+
+      const actual = estimateMicros(actualInputTokens, actualOutputTokens);
+      const delta = actual - pending.reservedMicros;
+      if (delta !== 0) {
+        pending.globalState.spentMicros = Math.max(0, pending.globalState.spentMicros + delta);
+        pending.actorCounter.spentMicros = Math.max(0, pending.actorCounter.spentMicros + delta);
+      }
+      return true;
+    },
+
+    /**
+     * Idempotently releases an unused reservation (e.g. upstream LLM HTTP failure before token usage),
+     * refunding `reservedMicros` exactly once.
+     */
+    releaseReservation(reservationId: string | null | undefined): boolean {
+      const key = reservationId?.trim();
+      if (!key) {
+        duplicateOrExpiredSettlementsCount += 1;
+        return false;
+      }
+      const nowMs = clock();
+      const pending = activeReservations.get(key, nowMs);
+      if (!pending || pending.state !== "RESERVED") {
+        duplicateOrExpiredSettlementsCount += 1;
+        return false;
+      }
+      pending.state = "RELEASED";
+      activeReservations.delete(key);
+
+      pending.globalState.spentMicros = Math.max(0, pending.globalState.spentMicros - pending.reservedMicros);
+      pending.actorCounter.spentMicros = Math.max(0, pending.actorCounter.spentMicros - pending.reservedMicros);
+      return true;
+    },
+
+    /**
+     * @deprecated Prefer `settleReservation(decision.reservationId, actualInputTokens, actualOutputTokens)`.
+     */
     settleActualUsage(
       actorId: string,
       reservedMicros: number,
@@ -244,15 +370,15 @@ export function createAiWalletShield(options: AiWalletShieldOptions) {
     ): void {
       if (reservedMicros <= 0) return;
       const nowMs = clock();
-      const today = rotateDay(nowMs);
+      const dayState = getOrRotateDayState(nowMs);
       const actual = estimateMicros(actualInputTokens, actualOutputTokens);
       const delta = actual - reservedMicros;
       if (delta === 0) return;
-      globalSpentMicros = Math.max(0, globalSpentMicros + delta);
-      const actorKey = `${today}:${normalizeWalletActor(actorId)}`;
-      const prev = actorDailySpend.get(actorKey, nowMs);
-      if (prev !== undefined) {
-        actorDailySpend.set(actorKey, Math.max(0, prev + delta), nowMs + DAILY_ACTOR_TTL_MS, nowMs);
+      dayState.spentMicros = Math.max(0, dayState.spentMicros + delta);
+      const actorKey = `${dayState.utcDay}:${normalizeWalletActor(actorId)}`;
+      const counter = actorDailySpend.get(actorKey, nowMs);
+      if (counter) {
+        counter.spentMicros = Math.max(0, counter.spentMicros + delta);
       }
     },
   };

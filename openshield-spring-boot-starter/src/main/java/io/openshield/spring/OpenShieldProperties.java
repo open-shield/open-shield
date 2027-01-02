@@ -745,6 +745,7 @@ public class OpenShieldProperties {
         private String apiKey = "";
         private String hmacSecret = "";
         private boolean allowInsecureHttp = false;
+        private boolean requireSignedResponses = false;
         private boolean autoSyncEnabled = true;
         private int syncIntervalSeconds = 30;
 
@@ -786,6 +787,14 @@ public class OpenShieldProperties {
 
         public void setAllowInsecureHttp(boolean allowInsecureHttp) {
             this.allowInsecureHttp = allowInsecureHttp;
+        }
+
+        public boolean isRequireSignedResponses() {
+            return requireSignedResponses;
+        }
+
+        public void setRequireSignedResponses(boolean requireSignedResponses) {
+            this.requireSignedResponses = requireSignedResponses;
         }
 
         public boolean isAutoSyncEnabled() {

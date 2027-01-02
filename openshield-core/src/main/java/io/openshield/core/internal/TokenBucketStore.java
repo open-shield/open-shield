@@ -87,4 +87,12 @@ public final class TokenBucketStore {
     public void reset(String bucketKey) {
         store.remove(bucketKey);
     }
+
+    public long expiredEvictions() {
+        return store.expiredEvictions();
+    }
+
+    public long capacityShedEvictions() {
+        return store.capacityShedEvictions();
+    }
 }

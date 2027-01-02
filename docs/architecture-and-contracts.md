@@ -1,4 +1,4 @@
-# OpenShield Architecture & Cross-Repo Contracts (`v1.1.0`)
+# OpenShield Architecture & Cross-Repo Contracts (`v1.2.0`)
 
 Living technical reference for the **OpenShield** Open-Core Data Plane (`open-shield`) and its bidirectional runtime interface with the **OpenShield Cloud** Commercial Control Plane (`../openshield-cloud`).
 
@@ -30,7 +30,7 @@ Living technical reference for the **OpenShield** Open-Core Data Plane (`open-sh
 
 ---
 
-## 2. Defense Rings Summary (`v1.1.0`)
+## 2. Defense Rings Summary (`v1.2.0`)
 
 | Ring | Module | Core Primitives | Guarantees |
 | :--- | :--- | :--- | :--- |
@@ -51,3 +51,8 @@ Living technical reference for the **OpenShield** Open-Core Data Plane (`open-sh
 3. **ASPM Exact-Segment Rule**: `AttackSurfaceAdvisor` matches sensitive entities (`patient(s)`, `invoice(s)`, `file(s)`, `document(s)`, `record(s)`, etc.) by exact path segment and skips internal/webhook/sync prefixes (`/error`, `/actuator`, `/webhooks/`, `/api/sync/`).
 4. **Fleet-Consistent Zero-PII Seed & Surgical Guardrails (`v0.9.0`)**: When `controlPlane.hmacSecret` is configured and no custom `privacySaltSeed` is supplied, all instances derive `SHA-256("openshield-fleet-privacy-v1:" + hmacSecret)` (`32` hex chars) so `act_<16hex>` correlates across pods without sharing raw IPs. `ShieldEngine` hard-protects `/`, `/health`, `/actuator*`, `/_next*`, `*/webhooks/*`, and `/api/v1/sync` from dynamic route throttles and preserves `ActorTier.TRUSTED` NAT immunity.
 5. **Cryptographic Sync Guards, 128-Bit Tokens & Per-Instance Isolation (`v1.1.0`)**: Remote Control Plane sync requires an explicit non-blank `hmacSecret`/`syncSecret` (no predictable fallback secrets) and `https://` transport (cleartext `http://` is restricted to `localhost`/`127.0.0.1`/`[::1]` unless `allowInsecureHttp` is explicitly set). Session token fingerprints (`sfp_<32hex>`) and `FormShield` timing MACs (`ost1.<ts>.<32hex>`) are 128-bit byte-for-byte identical across Java and TypeScript. Rate limits, quarantines, and `AiWalletShield` daily budgets execute in bounded per-instance RAM (`BoundedTtlStore`, `256`-char key cap, `4096`-char path cap) with zero blocking network/DB calls on the hot path.
+6. **Strict Concurrency Bounds, Idempotent AI Wallet, RFC 5952 IPv6 & Bidirectional HMAC Signing (`v1.2.0`)**:
+   - `BoundedTtlStore` enforces `map.size() <= maxEntries` atomically under multi-thread contention (lock-free fast path on existing keys / below-capacity inserts; dedicated `ReentrantLock` only on at-capacity eviction, never nested inside `ConcurrentHashMap.compute()`).
+   - `AiWalletShield` issues unique `reservationId` handles (`RESERVED -> SETTLED | RELEASED`, 30-min default TTL) bound to an atomic `GlobalDayState` UTC day object for idempotent `settleReservation`/`releaseReservation` and race-free midnight rollovers.
+   - `ClientIpResolver` canonicalizes IPv6 per RFC 5952 §4 and fails closed on `null`/unparseable direct peers (TypeScript preserves `null` fallback for Edge Fetch API unless `requireTrustedPeer: true`, failing closed on malformed peers).
+   - `openshield-cloud` signs `POST /api/v1/sync` responses via `X-OpenShield-Response-Timestamp` + `X-OpenShield-Response-Signature` (`HMAC-SHA256(secret, "${ts}.${projectIdLower}.${rawBody}")`), strictly verified by SDKs whenever present and enforced when `requireSignedResponses=true`. Shared `spec/conformance-vectors.json` enforces Java ↔ TypeScript parity.

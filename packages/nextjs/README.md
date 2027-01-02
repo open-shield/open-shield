@@ -10,13 +10,13 @@ Plug-and-play, zero-dependency runtime application security shield for **Next.js
    - Includes `createNegativeLookupGuard` (stops random-UUID cache-miss amplification), `createCspReportGuard` (per-IP CSP telemetry flood protection), and `buildHardenedSecurityHeaders`.
 2. **Ring 2 — Token Buckets, NAT Immunity, Stolen-Session DLP & BOLA/IDOR Armor**
    - Assigns continuous-refill token costs per route while ensuring verified `TRUSTED` professionals never suffer false-positive blocks on shared corporate/hospital NAT IPs.
-   - Tracks distinct protected records per session window and revokes compromised JWT fingerprints (`401 SESSION_REVOKED`) in `O(1)` memory, paired with `createBolaGuard` and actor-bound `createOpaqueIdSigner` (`oid1.*`).
+   - Tracks distinct protected records per session window and revokes compromised JWT fingerprints (`401 SESSION_REVOKED`) in bounded memory (amortized `O(1)` hot path), paired with `createBolaGuard` and actor-bound `createOpaqueIdSigner` (`oid1.*`).
 3. **Ring 3 — Zero-CAPTCHA Form & Browser/Scanner Armor**
    - Blocks headless form spam via decoy fields + HMAC-SHA256 render-timing tokens (`createFormShield`) without third-party tracking CAPTCHAs.
    - Intercepts offensive scanners (`sqlmap`, `nikto`, `nuclei`, `zgrab`, `gobuster`) and validates W3C `Sec-Fetch-Site` cross-site mutations.
 4. **Ring 4 — Bidirectional AI Pipeline, Unicode Smuggling & Denial-of-Wallet Shield**
    - `createAiPromptShield` & `createAiBidirectionalPipeline` strip invisible Unicode Tag characters (`U+E0000..U+E007F`), sanitize untrusted RAG chunks, redact streaming SSE PII leaks, detect canary token exfiltration, and wrap untrusted inputs in **Spotlighting** boundaries.
-   - `createAiWalletShield` enforces atomic Per-Actor Daily Caps and a Global Daily Hard Kill-Switch in micro-currency (`1 EUR/USD = 1_000_000 micros`).
+   - `createAiWalletShield` enforces atomic Per-Actor Daily Caps and a Global Daily Hard Kill-Switch in micro-currency (`1 EUR/USD = 1_000_000 micros`) with idempotent `reservationId` settlement (`settleReservation` / `releaseReservation`).
 5. **Ring 5 & Ring 6 — Live Control Plane, ASPM Gap Advisor & Sentinel Surgical Directives**
    - `createControlPlaneManager` & `analyzeAttackSurface` compute a 0–100 Security Posture Score (`A+` to `D`), surface live route configuration gaps, run isolated 5-Ring Diagnostic Self-Tests in microseconds, hot-swap `observe` <-> `enforce`, enforce Zero-PII cross-instance `quarantinedActorHashes` (`act_<16hex>`) and TTL-bounded `temporaryRouteRules` pushed by **OpenShield Sentinel Live AI**, and micro-flush anomalies in `~1s`.
 
@@ -29,7 +29,7 @@ Plug-and-play, zero-dependency runtime application security shield for **Next.js
 npm install @open-shield/nextjs
 
 # Or directly from a signed GitHub Release tarball
-npm install https://github.com/open-shield/open-shield/releases/download/v1.1.0/openshield-nextjs-1.1.0.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v1.2.0/open-shield-nextjs-1.2.0.tgz
 ```
 
 ### Protect Your Next.js Proxy

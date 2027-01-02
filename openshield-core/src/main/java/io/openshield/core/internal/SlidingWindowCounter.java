@@ -110,4 +110,12 @@ public final class SlidingWindowCounter {
     public void reset(String key) {
         store.remove(key);
     }
+
+    public long expiredEvictions() {
+        return store.expiredEvictions();
+    }
+
+    public long capacityShedEvictions() {
+        return store.capacityShedEvictions();
+    }
 }

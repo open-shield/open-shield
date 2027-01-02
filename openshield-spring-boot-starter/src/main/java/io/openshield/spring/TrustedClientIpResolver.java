@@ -43,4 +43,20 @@ public class TrustedClientIpResolver {
                 request.getRemoteAddr()
         );
     }
+
+    public boolean isUsingDefaultTrustedProxies() {
+        return delegate.isUsingDefaultTrustedProxies();
+    }
+
+    public long invalidPeerFallbacks() {
+        return delegate.invalidPeerFallbacks();
+    }
+
+    public long trustedProxyMatches() {
+        return delegate.trustedProxyMatches();
+    }
+
+    public ClientIpResolver coreResolver() {
+        return delegate;
+    }
 }

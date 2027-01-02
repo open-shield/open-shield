@@ -1,6 +1,7 @@
 package io.openshield.core.controlplane;
 
 import io.openshield.core.ShieldMode;
+import io.openshield.core.privacy.ClientIpResolver;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -22,7 +23,8 @@ public record RemoteFleetPolicy(
         List<String> pardonedActorHashes,
         List<ActorHashQuarantineDirective> quarantinedActorHashes,
         List<TemporaryRouteRuleDirective> temporaryRouteRules,
-        Integer recommendedSyncSeconds
+        Integer recommendedSyncSeconds,
+        String projectId
 ) {
     private static final int MAX_SYNC_RESPONSE_CHARS = 65_536;
     private static final int MAX_REMOTE_ACTOR_HASH_QUARANTINES = 256;
@@ -45,6 +47,32 @@ public record RemoteFleetPolicy(
                 pardonedActorHashes,
                 null,
                 null,
+                null,
+                null
+        );
+    }
+
+    public RemoteFleetPolicy(
+            long policyVersion,
+            ShieldMode mode,
+            Boolean underAttackLockdown,
+            List<String> allowlistedIps,
+            List<QuarantineDirective> quarantinedIps,
+            List<String> pardonedActorHashes,
+            List<ActorHashQuarantineDirective> quarantinedActorHashes,
+            List<TemporaryRouteRuleDirective> temporaryRouteRules,
+            Integer recommendedSyncSeconds
+    ) {
+        this(
+                policyVersion,
+                mode,
+                underAttackLockdown,
+                allowlistedIps,
+                quarantinedIps,
+                pardonedActorHashes,
+                quarantinedActorHashes,
+                temporaryRouteRules,
+                recommendedSyncSeconds,
                 null
         );
     }
@@ -90,6 +118,9 @@ public record RemoteFleetPolicy(
                 return null;
             }
             long version = asLong(root.get("policyVersion"), 0L);
+            String responseProjectId = (root.get("projectId") instanceof String pid && !pid.isBlank())
+                    ? pid.trim()
+                    : null;
             Object desiredObj = root.get("desiredPolicy");
             Map<String, Object> policyMap = (desiredObj instanceof Map<?, ?> m)
                     ? (Map<String, Object>) m
@@ -116,7 +147,10 @@ public record RemoteFleetPolicy(
                 allowlist = new ArrayList<>(rawAllow.size());
                 for (Object item : rawAllow) {
                     if (item instanceof String ip && !ip.isBlank()) {
-                        allowlist.add(ip.trim());
+                        String normalized = ClientIpResolver.normalizeIpLiteral(ip);
+                        if (normalized != null) {
+                            allowlist.add(normalized);
+                        }
                     }
                 }
             }
@@ -127,11 +161,15 @@ public record RemoteFleetPolicy(
                     if (item instanceof Map<?, ?> qm) {
                         Object ipObj = qm.get("ip");
                         if (ipObj instanceof String ip && !ip.isBlank()) {
+                            String normalized = ClientIpResolver.normalizeIpLiteral(ip);
+                            if (normalized == null) {
+                                continue;
+                            }
                             long banSec = Math.max(60L, asLong(qm.get("banSeconds"), 3600L));
                             String reason = (qm.get("reason") instanceof String r && !r.isBlank())
                                     ? r.trim()
                                     : "cloud-fleet-policy";
-                            quarantines.add(new QuarantineDirective(ip.trim(), banSec, reason));
+                            quarantines.add(new QuarantineDirective(normalized, banSec, reason));
                         }
                     }
                 }
@@ -231,7 +269,8 @@ public record RemoteFleetPolicy(
                     List.copyOf(pardons),
                     actorHashQuarantines != null ? List.copyOf(actorHashQuarantines) : null,
                     tempRouteRules != null ? List.copyOf(tempRouteRules) : null,
-                    recommendedSyncSec
+                    recommendedSyncSec,
+                    responseProjectId
             );
         } catch (RuntimeException ignored) {
             return null;

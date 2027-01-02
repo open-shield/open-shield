@@ -59,4 +59,12 @@ public final class RevokedSessionStore {
         });
         return newlyRevoked[0];
     }
+
+    public long expiredEvictions() {
+        return store.expiredEvictions();
+    }
+
+    public long capacityShedEvictions() {
+        return store.capacityShedEvictions();
+    }
 }

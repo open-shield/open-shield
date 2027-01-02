@@ -2,6 +2,7 @@ import type {
   ActorTier,
   BlockReason,
   CompromisedSessionEvent,
+  EngineHealthMetrics,
   IpResolutionOptions,
   IpResolutionStrategy,
   NextShieldOptions,
@@ -167,7 +168,7 @@ export function extractBearerFingerprint(headers: Headers): string | null {
 
 export const MAX_STORE_KEY_LENGTH = 256;
 export const MAX_RAW_PATH_LENGTH = 4_096;
-const MAX_EXPIRED_SCAN_BUDGET = 2_048;
+const MAX_EXPIRED_SCAN_BUDGET = 512;
 
 export function boundStoreKey(rawKey: string): string {
   if (rawKey.length <= MAX_STORE_KEY_LENGTH) return rawKey;
@@ -182,6 +183,8 @@ interface ExpiringEntry<V> {
 export class BoundedTtlStore<V> {
   private readonly map = new Map<string, ExpiringEntry<V>>();
   private readonly maxEntries: number;
+  private expiredEvictionCount = 0;
+  private capacityShedCount = 0;
 
   constructor(maxEntries: number) {
     this.maxEntries = Math.max(128, maxEntries);
@@ -193,6 +196,7 @@ export class BoundedTtlStore<V> {
     if (!entry) return undefined;
     if (entry.expiresAt <= nowMillis) {
       this.map.delete(safeKey);
+      this.expiredEvictionCount += 1;
       return undefined;
     }
     return entry.value;
@@ -216,11 +220,28 @@ export class BoundedTtlStore<V> {
     return this.map.size;
   }
 
+  capacity(): number {
+    return this.maxEntries;
+  }
+
+  expiredEvictions(): number {
+    return this.expiredEvictionCount;
+  }
+
+  capacityShedEvictions(): number {
+    return this.capacityShedCount;
+  }
+
+  totalEvictions(): number {
+    return this.expiredEvictionCount + this.capacityShedCount;
+  }
+
   private evictToCapacity(nowMillis: number): void {
     let scanned = 0;
     for (const [k, entry] of this.map) {
       if (entry.expiresAt <= nowMillis) {
         this.map.delete(k);
+        this.expiredEvictionCount += 1;
       }
       scanned += 1;
       if (scanned >= MAX_EXPIRED_SCAN_BUDGET && this.map.size < this.maxEntries) {
@@ -231,10 +252,11 @@ export class BoundedTtlStore<V> {
       }
     }
     if (this.map.size < this.maxEntries) return;
-    const toShed = Math.min(1_024, Math.max(1, Math.floor(this.maxEntries * 0.1)));
+    const toShed = Math.min(256, Math.max(1, Math.floor(this.maxEntries * 0.1)));
     let removed = 0;
     for (const k of this.map.keys()) {
       this.map.delete(k);
+      this.capacityShedCount += 1;
       removed += 1;
       if (removed >= toShed) break;
     }
@@ -325,6 +347,14 @@ export class SlidingWindowCounter {
   reset(key: string): void {
     this.store.delete(key);
   }
+
+  expiredEvictions(): number {
+    return this.store.expiredEvictions();
+  }
+
+  capacityShedEvictions(): number {
+    return this.store.capacityShedEvictions();
+  }
 }
 
 interface BucketState {
@@ -397,6 +427,14 @@ export class TokenBucketStore {
       retryAfterSeconds: 0,
     };
   }
+
+  expiredEvictions(): number {
+    return this.store.expiredEvictions();
+  }
+
+  capacityShedEvictions(): number {
+    return this.store.capacityShedEvictions();
+  }
 }
 
 interface DistinctWindowSet {
@@ -451,6 +489,14 @@ export class DistinctResourceTracker {
 
   reset(actorKey: string): void {
     this.store.delete(actorKey);
+  }
+
+  expiredEvictions(): number {
+    return this.store.expiredEvictions();
+  }
+
+  capacityShedEvictions(): number {
+    return this.store.capacityShedEvictions();
   }
 }
 
@@ -642,7 +688,61 @@ function parseLiteralIp(raw: string | null | undefined): ParsedIp | null {
     const v4 = v6.slice(12, 16);
     return { bytes: v4, canonical: `${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}` };
   }
-  return { bytes: v6, canonical: s.toLowerCase() };
+  return { bytes: v6, canonical: formatIpv6Canonical(v6) };
+}
+
+/**
+ * Serializes a 16-byte IPv6 address into canonical RFC 5952 §4 text form:
+ * lowercase hex, leading zeros suppressed per group, and the leftmost longest
+ * contiguous run of >= 2 zero 16-bit groups compressed to `::`.
+ */
+function formatIpv6Canonical(bytes: Uint8Array): string {
+  const groups = new Array<number>(8);
+  for (let i = 0; i < 8; i++) {
+    groups[i] = ((bytes[i * 2]! & 0xff) << 8) | (bytes[i * 2 + 1]! & 0xff);
+  }
+
+  let bestStart = -1;
+  let bestLen = 0;
+  let runStart = -1;
+  let runLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (runStart < 0) {
+        runStart = i;
+        runLen = 1;
+      } else {
+        runLen += 1;
+      }
+      if (runLen > bestLen) {
+        bestStart = runStart;
+        bestLen = runLen;
+      }
+    } else {
+      runStart = -1;
+      runLen = 0;
+    }
+  }
+  if (bestLen < 2) {
+    bestStart = -1;
+    bestLen = 0;
+  }
+
+  let out = "";
+  let i = 0;
+  while (i < 8) {
+    if (i === bestStart) {
+      out += "::";
+      i += bestLen;
+      continue;
+    }
+    if (i > 0 && i !== bestStart + bestLen) {
+      out += ":";
+    }
+    out += groups[i]!.toString(16);
+    i += 1;
+  }
+  return out;
 }
 
 function compileCidrs(specs: readonly string[]): readonly CidrBlock[] {
@@ -699,15 +799,32 @@ export function normalizeIpLiteral(raw: string | null | undefined): string | nul
   return parseLiteralIp(raw)?.canonical ?? null;
 }
 
+let globalInvalidPeerFallbackCount = 0;
+
+export function invalidPeerFallbackCount(): number {
+  return globalInvalidPeerFallbackCount;
+}
+
 export function resolveTrustedClientIp(
   headers: Headers,
   strategy: IpResolutionStrategy = "rightmost_forwarded_for",
   directFallback?: string | null,
   options?: IpResolutionOptions,
 ): string {
+  const hasExplicitPeer = typeof directFallback === "string" && directFallback.trim().length > 0;
   const parsedPeer = parseLiteralIp(directFallback);
   if (strategy === "direct") {
-    return parsedPeer?.canonical ?? "unknown";
+    if (!parsedPeer) {
+      globalInvalidPeerFallbackCount += 1;
+      return "unknown";
+    }
+    return parsedPeer.canonical;
+  }
+
+  // Fail-closed when a direct peer IP was provided (or required) but is unparseable / missing.
+  if ((hasExplicitPeer && !parsedPeer) || (options?.requireTrustedPeer && !parsedPeer)) {
+    globalInvalidPeerFallbackCount += 1;
+    return "unknown";
   }
 
   const maxHops = Math.max(1, Math.min(16, Math.trunc(options?.maxTrustedProxyHops ?? 2)));
@@ -1493,14 +1610,15 @@ export class ShieldEngine {
 
   allowlistIp(clientIp: string): void {
     if (!clientIp?.trim()) return;
-    const trimmed = clientIp.trim();
-    this.allowlistedIpSet.add(trimmed);
-    this.pardonIp(trimmed);
+    const canonical = normalizeIpLiteral(clientIp) ?? clientIp.trim();
+    this.allowlistedIpSet.add(canonical);
+    this.pardonIp(canonical);
   }
 
   removeAllowlistedIp(clientIp: string): void {
     if (!clientIp?.trim()) return;
-    this.allowlistedIpSet.delete(clientIp.trim());
+    const canonical = normalizeIpLiteral(clientIp) ?? clientIp.trim();
+    this.allowlistedIpSet.delete(canonical);
   }
 
   allowlistedIps(): string[] {
@@ -1508,7 +1626,47 @@ export class ShieldEngine {
   }
 
   isAllowlistedIp(clientIp: string | null | undefined): boolean {
-    return Boolean(clientIp && this.allowlistedIpSet.has(clientIp.trim()));
+    if (!clientIp?.trim()) return false;
+    const canonical = normalizeIpLiteral(clientIp) ?? clientIp.trim();
+    return this.allowlistedIpSet.has(canonical);
+  }
+
+  storeExpiredEvictions(): number {
+    return (
+      this.quarantines.expiredEvictions() +
+      this.revokedSessions.expiredEvictions() +
+      this.burstCounter.expiredEvictions() +
+      this.errorCounter.expiredEvictions() +
+      this.tokenBuckets.expiredEvictions() +
+      this.distinctTracker.expiredEvictions() +
+      this.actorHashIndex.expiredEvictions()
+    );
+  }
+
+  storeCapacitySheds(): number {
+    return (
+      this.quarantines.capacityShedEvictions() +
+      this.revokedSessions.capacityShedEvictions() +
+      this.burstCounter.capacityShedEvictions() +
+      this.errorCounter.capacityShedEvictions() +
+      this.tokenBuckets.capacityShedEvictions() +
+      this.distinctTracker.capacityShedEvictions() +
+      this.actorHashIndex.capacityShedEvictions()
+    );
+  }
+
+  healthMetrics(): EngineHealthMetrics {
+    const expired = this.storeExpiredEvictions();
+    const sheds = this.storeCapacitySheds();
+    return {
+      storeEvictions: expired + sheds,
+      storeExpiredEvictions: expired,
+      storeCapacitySheds: sheds,
+      invalidPeerFallbacks: globalInvalidPeerFallbackCount,
+      duplicateSettlementsIgnored: 0,
+      syncFailures: 0,
+      invalidResponseSignatures: 0,
+    };
   }
 
   manualQuarantineIp(clientIp: string, banSeconds = 3600, reasonLabel = "manual-ban"): void {

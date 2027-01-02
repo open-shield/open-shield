@@ -9,9 +9,11 @@ import io.openshield.core.internal.RevokedSessionStore;
 import io.openshield.core.internal.ShieldMetricsRecorder;
 import io.openshield.core.internal.SlidingWindowCounter;
 import io.openshield.core.internal.TokenBucketStore;
+import io.openshield.core.privacy.ClientIpResolver;
 import io.openshield.core.privacy.PrivacyIpHasher;
 import io.openshield.core.telemetry.CompromisedSessionEvent;
 import io.openshield.core.telemetry.CompromisedSessionHandler;
+import io.openshield.core.telemetry.EngineHealthMetrics;
 import io.openshield.core.telemetry.SecurityEvent;
 import io.openshield.core.telemetry.SecurityEventSink;
 import io.openshield.core.telemetry.SecurityEventType;
@@ -164,15 +166,15 @@ public final class ShieldEngine {
 
     public void allowlistIp(String clientIp) {
         if (clientIp != null && !clientIp.isBlank()) {
-            String trimmed = clientIp.trim();
-            allowlistedIps.add(trimmed);
-            pardonIp(trimmed);
+            String canonical = canonicalizeOrTrimIp(clientIp);
+            allowlistedIps.add(canonical);
+            pardonIp(canonical);
         }
     }
 
     public void removeAllowlistedIp(String clientIp) {
         if (clientIp != null && !clientIp.isBlank()) {
-            allowlistedIps.remove(clientIp.trim());
+            allowlistedIps.remove(canonicalizeOrTrimIp(clientIp));
         }
     }
 
@@ -181,7 +183,41 @@ public final class ShieldEngine {
     }
 
     public boolean isAllowlistedIp(String clientIp) {
-        return clientIp != null && allowlistedIps.contains(clientIp.trim());
+        return clientIp != null && allowlistedIps.contains(canonicalizeOrTrimIp(clientIp));
+    }
+
+    private static String canonicalizeOrTrimIp(String clientIp) {
+        String normalized = ClientIpResolver.normalizeIpLiteral(clientIp);
+        return (normalized != null) ? normalized : clientIp.trim();
+    }
+
+    public long storeExpiredEvictions() {
+        return quarantineRegistry.expiredEvictions()
+                + revokedSessionStore.expiredEvictions()
+                + preAuthBurstCounter.expiredEvictions()
+                + suspiciousErrorCounter.expiredEvictions()
+                + tokenBucketStore.expiredEvictions()
+                + distinctResourceTracker.expiredEvictions()
+                + actorHashIndex.expiredEvictions();
+    }
+
+    public long storeCapacitySheds() {
+        return quarantineRegistry.capacityShedEvictions()
+                + revokedSessionStore.capacityShedEvictions()
+                + preAuthBurstCounter.capacityShedEvictions()
+                + suspiciousErrorCounter.capacityShedEvictions()
+                + tokenBucketStore.capacityShedEvictions()
+                + distinctResourceTracker.capacityShedEvictions()
+                + actorHashIndex.capacityShedEvictions();
+    }
+
+    /**
+     * Returns low-cardinality internal engine store health metrics (zero PII, zero dynamic labels).
+     */
+    public EngineHealthMetrics healthMetrics() {
+        long expired = storeExpiredEvictions();
+        long sheds = storeCapacitySheds();
+        return new EngineHealthMetrics(expired + sheds, expired, sheds, 0L, 0L, 0L, 0L);
     }
 
     /**

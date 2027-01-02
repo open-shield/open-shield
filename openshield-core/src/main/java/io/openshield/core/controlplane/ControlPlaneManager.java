@@ -15,6 +15,8 @@ import io.openshield.core.form.BrowserSignalInspector;
 import io.openshield.core.form.FormShield;
 import io.openshield.core.form.FormVerdict;
 import io.openshield.core.form.FormViolation;
+import io.openshield.core.privacy.ClientIpResolver;
+import io.openshield.core.telemetry.EngineHealthMetrics;
 import io.openshield.core.telemetry.SecurityEvent;
 import io.openshield.core.telemetry.ShieldMetricsSnapshot;
 
@@ -43,7 +45,7 @@ import java.util.UUID;
  */
 public final class ControlPlaneManager {
 
-    public static final String SDK_VERSION = "1.1.0";
+    public static final String SDK_VERSION = "1.2.0";
     private static final String RUNTIME_DESCRIPTOR = detectJavaRuntimeDescriptor();
 
     private final ShieldEngine engine;
@@ -166,6 +168,18 @@ public final class ControlPlaneManager {
         if (outcome.delivered() && outcome.responseBody() != null && !outcome.responseBody().isBlank()) {
             RemoteFleetPolicy remotePolicy = RemoteFleetPolicy.parseFromSyncResponse(outcome.responseBody());
             if (remotePolicy != null) {
+                if (remotePolicy.projectId() != null
+                        && !remotePolicy.projectId().equalsIgnoreCase(syncClient.projectId())) {
+                    syncClient.recordInvalidResponseSignature();
+                    this.lastSyncDelivered = false;
+                    return new ControlPlaneSyncClient.SyncOutcome(
+                            true,
+                            false,
+                            outcome.httpStatus(),
+                            now,
+                            "PROJECT_ID_MISMATCH"
+                    );
+                }
                 applyRemotePolicy(remotePolicy);
             }
         }
@@ -173,32 +187,91 @@ public final class ControlPlaneManager {
     }
 
     /**
-     * Applies a {@link RemoteFleetPolicy} idempotently when its {@code policyVersion}
+     * Returns aggregated low-cardinality health counters across internal stores, AI wallet,
+     * Control Plane sync, and (optionally) {@link ClientIpResolver}.
+     */
+    public EngineHealthMetrics healthMetrics() {
+        return healthMetrics(null);
+    }
+
+    public EngineHealthMetrics healthMetrics(ClientIpResolver ipResolver) {
+        long expired = engine.storeExpiredEvictions();
+        long sheds = engine.storeCapacitySheds();
+        long walletEvictions = (walletShield != null) ? walletShield.totalStoreEvictions() : 0L;
+        long dupSettlements = (walletShield != null) ? walletShield.duplicateOrExpiredSettlementsIgnored() : 0L;
+        long invalidPeers = (ipResolver != null) ? ipResolver.invalidPeerFallbacks() : 0L;
+        return new EngineHealthMetrics(
+                expired + sheds + walletEvictions,
+                expired,
+                sheds,
+                invalidPeers,
+                dupSettlements,
+                syncClient.syncFailures(),
+                syncClient.invalidResponseSignatures()
+        );
+    }
+
+    /**
+     * Validates and applies a {@link RemoteFleetPolicy} idempotently when its {@code policyVersion}
      * is strictly newer than {@link #appliedPolicyVersion()}.
      */
     public synchronized boolean applyRemotePolicy(RemoteFleetPolicy policy) {
         if (policy == null || policy.policyVersion() <= this.appliedPolicyVersion) {
             return false;
         }
+        if (policy.projectId() != null
+                && !policy.projectId().isBlank()
+                && !policy.projectId().equalsIgnoreCase(syncClient.projectId())) {
+            syncClient.recordInvalidResponseSignature();
+            return false;
+        }
+
+        // Pre-validate and canonicalize IP lists before mutating ShieldEngine state.
+        Set<String> validatedAllowlist = null;
+        if (policy.allowlistedIps() != null) {
+            validatedAllowlist = new LinkedHashSet<>(policy.allowlistedIps().size());
+            for (String rawIp : policy.allowlistedIps()) {
+                String canonical = ClientIpResolver.normalizeIpLiteral(rawIp);
+                if (canonical != null) {
+                    validatedAllowlist.add(canonical);
+                }
+            }
+        }
+        List<RemoteFleetPolicy.QuarantineDirective> validatedQuarantines = null;
+        if (policy.quarantinedIps() != null) {
+            validatedQuarantines = new ArrayList<>(policy.quarantinedIps().size());
+            for (RemoteFleetPolicy.QuarantineDirective q : policy.quarantinedIps()) {
+                if (q != null && q.ip() != null) {
+                    String canonical = ClientIpResolver.normalizeIpLiteral(q.ip());
+                    if (canonical != null) {
+                        validatedQuarantines.add(new RemoteFleetPolicy.QuarantineDirective(
+                                canonical,
+                                Math.max(60L, q.banSeconds()),
+                                q.reason()
+                        ));
+                    }
+                }
+            }
+        }
+
         if (policy.mode() != null) {
             engine.setRuntimeMode(policy.mode());
         }
         if (policy.underAttackLockdown() != null) {
             engine.setUnderAttackLockdown(policy.underAttackLockdown());
         }
-        if (policy.allowlistedIps() != null) {
-            Set<String> desiredAllowlist = new LinkedHashSet<>(policy.allowlistedIps());
+        if (validatedAllowlist != null) {
             for (String currentIp : engine.allowlistedIps()) {
-                if (!desiredAllowlist.contains(currentIp)) {
+                if (!validatedAllowlist.contains(currentIp)) {
                     engine.removeAllowlistedIp(currentIp);
                 }
             }
-            for (String desiredIp : desiredAllowlist) {
+            for (String desiredIp : validatedAllowlist) {
                 engine.allowlistIp(desiredIp);
             }
         }
-        if (policy.quarantinedIps() != null) {
-            for (RemoteFleetPolicy.QuarantineDirective q : policy.quarantinedIps()) {
+        if (validatedQuarantines != null) {
+            for (RemoteFleetPolicy.QuarantineDirective q : validatedQuarantines) {
                 if (!engine.isAllowlistedIp(q.ip())) {
                     engine.manualQuarantineIp(q.ip(), q.banSeconds(), q.reason());
                 }

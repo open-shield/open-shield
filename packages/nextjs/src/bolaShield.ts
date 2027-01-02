@@ -1,13 +1,12 @@
-import { DistinctResourceTracker, type ShieldEngine } from "./engine.js";
+import { DistinctResourceTracker, boundStoreKey, type ShieldEngine } from "./engine.js";
 import type { ActorTier, ShieldDecision } from "./types.js";
 
 const HANDLE_PREFIX = "oid1";
-const MAX_BOLA_KEY_LENGTH = 256;
 
 function boundKey(raw: string | null | undefined, fallback: string): string {
   const trimmed = raw?.trim();
   if (!trimmed) return fallback;
-  return trimmed.length <= MAX_BOLA_KEY_LENGTH ? trimmed : trimmed.slice(0, MAX_BOLA_KEY_LENGTH);
+  return boundStoreKey(trimmed);
 }
 
 function toBase64Url(input: string): string {

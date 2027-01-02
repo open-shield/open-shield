@@ -1,13 +1,16 @@
-import { ShieldEngine, deriveFleetPrivacySeed } from "./engine.js";
+import { ShieldEngine, deriveFleetPrivacySeed, normalizeIpLiteral } from "./engine.js";
 import { createAiPromptShield, createAiWalletShield } from "./aiShield.js";
 import {
   createFormShield,
   isDisallowedCrossSiteMutation,
   isOffensiveScannerUserAgent,
 } from "./formShield.js";
-import type { BlockReason, SecurityEvent, ShieldMode } from "./types.js";
+import type { BlockReason, EngineHealthMetrics, SecurityEvent, ShieldMode } from "./types.js";
 
-export const OPENSHIELD_SDK_VERSION = "1.1.0";
+export const OPENSHIELD_SDK_VERSION = "1.2.0";
+export const HEADER_OPENSHIELD_RESPONSE_TIMESTAMP = "X-OpenShield-Response-Timestamp";
+export const HEADER_OPENSHIELD_RESPONSE_SIGNATURE = "X-OpenShield-Response-Signature";
+export const MAX_RESPONSE_CLOCK_SKEW_SECONDS = 300;
 
 function detectNextRuntimeDescriptor(): string {
   const details: string[] = [];
@@ -273,6 +276,7 @@ export interface RemoteTemporaryRouteRuleDirective {
 
 export interface RemoteFleetPolicy {
   readonly policyVersion: number;
+  readonly projectId?: string;
   readonly mode?: ShieldMode;
   readonly underAttackLockdown?: boolean;
   readonly allowlistedIps?: readonly string[];
@@ -393,6 +397,90 @@ export async function computeControlPlaneHmac(
 }
 
 /**
+ * Computes the canonical response HMAC-SHA256 signature (`sha256=<64hex>`) over
+ * `<epochSeconds>.<projectIdLower>.<rawResponseBody>`, byte-for-byte compatible with
+ * Java `ControlPlaneSyncClient.computeResponseHmacSignature` and `openshield-cloud`.
+ */
+export async function computeControlPlaneResponseHmac(
+  secret: string,
+  epochSeconds: number,
+  projectId: string,
+  rawResponseBody: string,
+): Promise<string> {
+  const effectiveSecret = secret?.trim() ?? "";
+  if (!effectiveSecret) {
+    throw new Error("Control Plane HMAC secret must be explicitly configured before signing");
+  }
+  const boundProject = (projectId || "default-saas").trim().toLowerCase();
+  const encoder = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    encoder.encode(effectiveSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sigBuffer = await globalThis.crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(`${Math.trunc(epochSeconds)}.${boundProject}.${rawResponseBody}`),
+  );
+  const hex = Array.from(new Uint8Array(sigBuffer), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+  return `sha256=${hex}`;
+}
+
+function constantTimeStringEquals(a: string, b: string): boolean {
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+/**
+ * Verifies `X-OpenShield-Response-Timestamp` and `X-OpenShield-Response-Signature` in constant time
+ * within `±300s`. When both headers are absent and `requireSignedResponses` is `false`, returns `true`
+ * for backwards compatibility; when either header is present, strict verification is always enforced.
+ */
+export async function verifyControlPlaneResponseSignature(params: {
+  readonly secret: string;
+  readonly projectId: string;
+  readonly responseTimestampHeader: string | null;
+  readonly responseSignatureHeader: string | null;
+  readonly rawResponseBody: string;
+  readonly requireSignedResponses?: boolean;
+  readonly nowEpochSeconds?: number;
+}): Promise<boolean> {
+  const hasTs = Boolean(params.responseTimestampHeader?.trim());
+  const hasSig = Boolean(params.responseSignatureHeader?.trim());
+  if (!hasTs && !hasSig) {
+    return !params.requireSignedResponses;
+  }
+  if (!hasTs || !hasSig || !params.secret?.trim()) {
+    return false;
+  }
+  const respEpoch = Number(params.responseTimestampHeader!.trim());
+  if (!Number.isFinite(respEpoch)) {
+    return false;
+  }
+  const nowSec = params.nowEpochSeconds ?? Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSec - Math.trunc(respEpoch)) > MAX_RESPONSE_CLOCK_SKEW_SECONDS) {
+    return false;
+  }
+  const expected = await computeControlPlaneResponseHmac(
+    params.secret,
+    Math.trunc(respEpoch),
+    params.projectId,
+    params.rawResponseBody,
+  );
+  const actual = params.responseSignatureHeader!.trim().toLowerCase();
+  return constantTimeStringEquals(expected, actual);
+}
+
+/**
  * Module 5 — Next.js / TypeScript Control Plane Manager
  * (Posture Score, Non-Destructive 5-Ring Self-Test & Bidirectional HMAC Cloud Fleet Sync).
  */
@@ -401,6 +489,8 @@ export function createControlPlaneManager(options: {
   readonly walletShield?: {
     readonly globalSpentTodayMicros: () => number;
     readonly maxGlobalDailyMicros: () => number;
+    readonly duplicateOrExpiredSettlementsIgnored?: () => number;
+    readonly totalStoreEvictions?: () => number;
   };
   readonly offensiveScannerTrapEnabled?: boolean;
   readonly aiShieldEnabled?: boolean;
@@ -409,6 +499,7 @@ export function createControlPlaneManager(options: {
   readonly apiKey?: string;
   readonly syncSecret?: string;
   readonly allowInsecureHttp?: boolean;
+  readonly requireSignedResponses?: boolean;
   readonly instanceId?: string;
   readonly autoSync?: {
     readonly enabled?: boolean;
@@ -426,7 +517,10 @@ export function createControlPlaneManager(options: {
   const syncSecret = options.syncSecret?.trim() ?? "";
   const hasExplicitSecret = syncSecret.length > 0;
   const allowInsecureHttp = options.allowInsecureHttp ?? false;
+  const requireSignedResponses = options.requireSignedResponses ?? false;
   const instanceId = options.instanceId?.trim() || randomInstanceId();
+  let syncFailuresCount = 0;
+  let invalidResponseSignaturesCount = 0;
   let appliedPolicyVersion = 0;
   let recommendedSyncSeconds = 0;
   let anomalyPending = false;
@@ -598,28 +692,59 @@ export function createControlPlaneManager(options: {
     if (!policy || typeof policy.policyVersion !== "number" || policy.policyVersion <= appliedPolicyVersion) {
       return false;
     }
+    if (
+      policy.projectId &&
+      policy.projectId.trim() &&
+      policy.projectId.trim().toLowerCase() !== projectId.toLowerCase()
+    ) {
+      invalidResponseSignaturesCount += 1;
+      return false;
+    }
+
+    // Pre-validate and canonicalize IP lists before mutating ShieldEngine state.
+    let validatedAllowlist: Set<string> | null = null;
+    if (Array.isArray(policy.allowlistedIps)) {
+      validatedAllowlist = new Set<string>();
+      for (const rawIp of policy.allowlistedIps) {
+        const canonical = normalizeIpLiteral(rawIp);
+        if (canonical) {
+          validatedAllowlist.add(canonical);
+        }
+      }
+    }
+    const validatedQuarantines: Array<{ ip: string; banSeconds: number; reason: string }> = [];
+    if (Array.isArray(policy.quarantinedIps)) {
+      for (const q of policy.quarantinedIps) {
+        const canonical = normalizeIpLiteral(q?.ip);
+        if (canonical) {
+          validatedQuarantines.push({
+            ip: canonical,
+            banSeconds: Math.max(60, q.banSeconds || 3600),
+            reason: q.reason ?? "cloud-fleet-policy",
+          });
+        }
+      }
+    }
+
     if (policy.mode === "enforce" || policy.mode === "observe") {
       engine.setRuntimeMode(policy.mode);
     }
     if (typeof policy.underAttackLockdown === "boolean") {
       engine.setUnderAttackLockdown(policy.underAttackLockdown);
     }
-    if (Array.isArray(policy.allowlistedIps)) {
-      const desired = new Set(policy.allowlistedIps.map((ip) => ip.trim()).filter(Boolean));
+    if (validatedAllowlist !== null) {
       for (const existing of engine.allowlistedIps()) {
-        if (!desired.has(existing)) {
+        if (!validatedAllowlist.has(existing)) {
           engine.removeAllowlistedIp(existing);
         }
       }
-      for (const ip of desired) {
+      for (const ip of validatedAllowlist) {
         engine.allowlistIp(ip);
       }
     }
-    if (Array.isArray(policy.quarantinedIps)) {
-      for (const q of policy.quarantinedIps) {
-        if (q?.ip && !engine.isAllowlistedIp(q.ip)) {
-          engine.manualQuarantineIp(q.ip, Math.max(60, q.banSeconds || 3600), q.reason ?? "cloud-fleet-policy");
-        }
+    for (const q of validatedQuarantines) {
+      if (!engine.isAllowlistedIp(q.ip)) {
+        engine.manualQuarantineIp(q.ip, q.banSeconds, q.reason);
       }
     }
     if (Array.isArray(policy.pardonedActorHashes)) {
@@ -717,27 +842,62 @@ export function createControlPlaneManager(options: {
         headers,
         body,
       });
-      const ok = res.status >= 200 && res.status < 300;
+      let ok = res.status >= 200 && res.status < 300;
       let policyApplied = false;
-      if (ok) {
-        const json = (await res.json().catch(() => null)) as {
-          policyVersion?: number;
-          recommendedSyncSeconds?: number;
-          desiredPolicy?: Omit<RemoteFleetPolicy, "policyVersion">;
-        } | null;
-        if (
-          typeof json?.recommendedSyncSeconds === "number" &&
-          json.recommendedSyncSeconds >= 5 &&
-          json.recommendedSyncSeconds <= 120
-        ) {
-          recommendedSyncSeconds = Math.trunc(json.recommendedSyncSeconds);
-        }
-        if (json?.desiredPolicy && typeof json.policyVersion === "number") {
-          policyApplied = applyRemotePolicy({
-            policyVersion: json.policyVersion,
-            recommendedSyncSeconds: json.recommendedSyncSeconds,
-            ...json.desiredPolicy,
-          });
+      if (!ok) {
+        syncFailuresCount += 1;
+      } else {
+        const rawResponseBody = await res.text().catch(() => "");
+        const sigValid = await verifyControlPlaneResponseSignature({
+          secret: syncSecret,
+          projectId,
+          responseTimestampHeader: res.headers.get(HEADER_OPENSHIELD_RESPONSE_TIMESTAMP),
+          responseSignatureHeader: res.headers.get(HEADER_OPENSHIELD_RESPONSE_SIGNATURE),
+          rawResponseBody,
+          requireSignedResponses,
+          nowEpochSeconds: epochSec,
+        });
+        if (!sigValid) {
+          invalidResponseSignaturesCount += 1;
+          syncFailuresCount += 1;
+          ok = false;
+        } else {
+          type SyncResponsePayload = {
+            projectId?: string;
+            policyVersion?: number;
+            recommendedSyncSeconds?: number;
+            desiredPolicy?: Omit<RemoteFleetPolicy, "policyVersion">;
+          };
+          let json: SyncResponsePayload | null = null;
+          try {
+            json = rawResponseBody ? (JSON.parse(rawResponseBody) as SyncResponsePayload) : null;
+          } catch {
+            json = null;
+          }
+          if (
+            json?.projectId &&
+            json.projectId.trim().toLowerCase() !== projectId.toLowerCase()
+          ) {
+            invalidResponseSignaturesCount += 1;
+            syncFailuresCount += 1;
+            ok = false;
+          } else {
+            if (
+              typeof json?.recommendedSyncSeconds === "number" &&
+              json.recommendedSyncSeconds >= 5 &&
+              json.recommendedSyncSeconds <= 120
+            ) {
+              recommendedSyncSeconds = Math.trunc(json.recommendedSyncSeconds);
+            }
+            if (json?.desiredPolicy && typeof json.policyVersion === "number") {
+              policyApplied = applyRemotePolicy({
+                policyVersion: json.policyVersion,
+                projectId: json.projectId,
+                recommendedSyncSeconds: json.recommendedSyncSeconds,
+                ...json.desiredPolicy,
+              });
+            }
+          }
         }
       }
       anomalyPending = false;
@@ -752,6 +912,7 @@ export function createControlPlaneManager(options: {
         recommendedSyncSeconds: recommendedSyncSeconds || undefined,
       };
     } catch {
+      syncFailuresCount += 1;
       return {
         configured: true,
         delivered: false,
@@ -814,6 +975,21 @@ export function createControlPlaneManager(options: {
     evaluateGapFindings,
 
     evaluatePosture,
+
+    healthMetrics(): EngineHealthMetrics {
+      const base = engine.healthMetrics();
+      const walletEvictions = walletShield?.totalStoreEvictions?.() ?? 0;
+      const dupSettlements = walletShield?.duplicateOrExpiredSettlementsIgnored?.() ?? 0;
+      return {
+        storeEvictions: base.storeEvictions + walletEvictions,
+        storeExpiredEvictions: base.storeExpiredEvictions,
+        storeCapacitySheds: base.storeCapacitySheds,
+        invalidPeerFallbacks: base.invalidPeerFallbacks,
+        duplicateSettlementsIgnored: dupSettlements,
+        syncFailures: syncFailuresCount,
+        invalidResponseSignatures: invalidResponseSignaturesCount,
+      };
+    },
 
     applyRemotePolicy,
 

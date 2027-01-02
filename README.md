@@ -24,7 +24,7 @@ Perimeter CDNs and traditional network WAFs see raw TCP/HTTP packets, not **auth
 2. **Post-Auth Scraping & Stolen Sessions (BOLA / DLP)**: Once malware or a browser extension steals a valid session cookie/JWT, perimeter WAFs wave every request through while hundreds of customer records are quietly exfiltrated.
 3. **LLM Prompt-Injection & Denial-of-Wallet**: Indirect prompt injection (including invisible Unicode `U+E0000` ASCII smuggling) and automated token-draining loops bypass classic regex WAF rules and can burn thousands of euros in cloud AI spend overnight.
 
-OpenShield runs **inside your application boundary** in microseconds (`O(1)` lock-free bounded memory), combining perimeter deception with post-authentication role awareness, surgical session revocation, AI guardrails, and cryptographically sealed GDPR Art. 32 compliance attestations.
+OpenShield runs **inside your application boundary** with **bounded memory and amortized `O(1)` hot-path execution (`< 0.1 ms`)** (fast-path lookups/updates without global locks; bounded worst-case eviction shedding when capacity is reached), combining perimeter deception with post-authentication role awareness, surgical session revocation, idempotent AI guardrails, and cryptographically sealed GDPR Art. 32 compliance attestations.
 
 ---
 
@@ -50,7 +50,7 @@ OpenShield runs **inside your application boundary** in microseconds (`O(1)` loc
 <dependency>
     <groupId>cloud.openshield</groupId>
     <artifactId>openshield-spring-boot-starter</artifactId>
-    <version>1.1.0</version>
+    <version>1.2.0</version>
 </dependency>
 ```
 
@@ -63,9 +63,12 @@ openshield:
   enabled: true
   mode: ${OPENSHIELD_MODE:observe} # Start in observe, hot-swap or switch to enforce
   ip-strategy: rightmost_forwarded_for
-  max-trusted-proxy-hops: 2        # Peels internal load-balancer hops (RFC 1918 / loopback by default)
-  # trusted-proxies:               # Optional explicit reverse-proxy CIDRs
-  #   - 10.0.0.0/8
+  max-trusted-proxy-hops: 2        # Peels trusted proxy hops right-to-left (RFC 5952 IPv6 canonical)
+  # Recommended in production Kubernetes/VPC clusters: replace wide RFC 1918 defaults with exact ingress/LB CIDRs
+  # trusted-proxies:
+  #   - 127.0.0.1/32
+  #   - 169.254.1.0/24
+  #   - 10.128.0.0/20
   trusted-roles:
     - ROLE_DOCTOR
     - ROLE_ADMIN
@@ -93,7 +96,7 @@ openshield:
 npm install @open-shield/nextjs
 
 # Or directly from GitHub Releases (zero auth required)
-npm install https://github.com/open-shield/open-shield/releases/download/v1.1.0/openshield-nextjs-1.1.0.tgz
+npm install https://github.com/open-shield/open-shield/releases/download/v1.2.0/open-shield-nextjs-1.2.0.tgz
 ```
 
 ```ts

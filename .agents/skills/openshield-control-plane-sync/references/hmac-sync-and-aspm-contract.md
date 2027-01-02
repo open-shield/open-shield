@@ -1,16 +1,25 @@
 # HMAC-SHA256 Cloud Sync & ASPM Wire Contract
 
-Canonical contract between `open-shield` SDKs (`v0.5.0+` / `v0.9.0`) and `openshield-cloud` (`POST /api/v1/sync`).
+Canonical contract between `open-shield` SDKs (`v0.5.0+` / `v1.2.0`) and `openshield-cloud` (`POST /api/v1/sync`).
 
 ## 1. HTTP Headers (`POST /api/v1/sync`)
+
+### Outbound Request Headers (SDK → Cloud)
 
 | Header | Example | Rule |
 | :--- | :--- | :--- |
 | `Content-Type` | `application/json; charset=utf-8` | Max body `256 KiB` (`262_144` bytes) |
-| `X-OpenShield-Project` | `medflow-prod` | Lowercase alphanumeric + `-`/`_` (`3–48` chars) |
+| `X-OpenShield-Project` | `medflow-prod` | Lowercase alphanumeric + `-`/`_` (`3–48` chars); must match body `projectId` if present (`400 PROJECT_ID_MISMATCH`) |
 | `X-OpenShield-Key` | `osk_live_<32hex>` | Constant-time verified against tenant `apiKey` |
 | `X-OpenShield-Timestamp` | `1767119700` | UTC epoch seconds; rejected outside `±300s` |
 | `X-OpenShield-Signature` | `sha256=<64hex>` | `HMAC-SHA256(hmacSecret, "${timestamp}.${rawBody}")` |
+
+### Inbound Response Headers (Cloud → SDK, `v1.2.0`)
+
+| Header | Example | Rule |
+| :--- | :--- | :--- |
+| `X-OpenShield-Response-Timestamp` | `1767119701` | UTC epoch seconds; rejected outside `±300s` |
+| `X-OpenShield-Response-Signature` | `sha256=<64hex>` | `HMAC-SHA256(hmacSecret, "${responseTimestamp}.${projectIdLower}.${rawResponseBody}")`; strictly verified whenever present, required when `requireSignedResponses=true` |
 
 ## 2. Outbound Heartbeat Request Body (`IncomingHeartbeatPayload`)
 

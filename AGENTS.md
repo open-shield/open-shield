@@ -6,7 +6,7 @@ Authoritative orientation and guardrails for AI agents working in `open-shield` 
 
 - **Ponytail (Smallest Complete Change)**: Solve the whole problem with minimal code. Reuse existing primitives (`BoundedTtlStore`, `SlidingWindowCounter`, `TokenBucketStore`, `DistinctResourceTracker`). Never add speculative abstractions or unrequested options.
 - **Zero Hot-Path Dependencies**:
-  - `openshield-core` (`Java 21+`) and `packages/nextjs` (`TypeScript ESM`) MUST maintain **zero external runtime dependencies** and `O(1)` bounded in-memory execution (`< 0.1 ms` on the request path).
+  - `openshield-core` (`Java 21+`) and `packages/nextjs` (`TypeScript ESM`) MUST maintain **zero external runtime dependencies** and bounded-memory, amortized `O(1)` hot-path execution (`< 0.1 ms` on the request path).
   - Never perform blocking network/DB calls on the request hot path; Cloud Control Plane sync runs strictly out-of-band (`ControlPlaneAutoSyncLifecycle` / background heartbeat).
 - **Mandatory Java <-> TypeScript Parity**:
   - Every defense ring, threat detector, config knob, `BlockReason`, ASPM rule (`AttackSurfaceAdvisor`), or Control Plane sync field MUST stay functionally equivalent across Java (`openshield-core` + `openshield-spring-boot-starter`) and TypeScript (`packages/nextjs`).
@@ -21,6 +21,7 @@ Authoritative orientation and guardrails for AI agents working in `open-shield` 
 | `openshield-core/` | Pure Java 21+ zero-dependency engine: Rings 1–5 (`ShieldEngine`, `bola/`, `form/`, `ai/`, `controlplane/`, `privacy/`, `telemetry/`, `internal/`) |
 | `openshield-spring-boot-starter/` | Spring Boot 3/4 starter: `OpenShieldFilter`, `OpenShieldQuotaInterceptor`, `@ShieldQuota`, `@ShieldProtectedResource`, `@ShieldOwnedResource`, `SpringAttackSurfaceScanner`, `ControlPlaneAutoSyncLifecycle` |
 | `packages/nextjs/` | `@open-shield/nextjs` zero-dependency ESM SDK for Next.js 15/16 App Router (`engine.ts`, `bolaShield.ts`, `formShield.ts`, `aiShield.ts`, `aiPipeline.ts`, `controlPlane.ts`) |
+| `spec/` | Shared cross-language JSON conformance vectors (`conformance-vectors.json`) executed identically by JUnit 5 and Vitest |
 | `docs/` | Living technical architecture (`architecture-and-contracts.md`) and progressive engineering/ADR ledger (`knowledge-log.md`) |
 | `.agents/` | Project agents (`agents/`), progressive-disclosure skills (`skills/`), automated `Stop` hook (`hooks.json`), and drift verifier (`scripts/`) |
 | `../openshield-cloud/` | Companion proprietary B2B SaaS Control Plane (Next.js 16, `/api/v1/sync`, `/console`, bilingual `/docs`) |

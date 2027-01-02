@@ -72,6 +72,14 @@ public final class QuarantineRegistry {
         store.remove(actorKey);
     }
 
+    public long expiredEvictions() {
+        return store.expiredEvictions();
+    }
+
+    public long capacityShedEvictions() {
+        return store.capacityShedEvictions();
+    }
+
     static long computeEscalatedBanSeconds(long baseSeconds, long maxSeconds, int strike) {
         if (strike <= 1 || baseSeconds >= maxSeconds) {
             return Math.min(baseSeconds, maxSeconds);
