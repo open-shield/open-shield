@@ -5,6 +5,10 @@ Whenever a permanent rule emerges here, promote a 1–2 line guardrail to the ow
 
 ---
 
+## 2027-01-02 — Idempotent & Retry-Hardened Multi-Registry Release Workflow (`v1.1.0` CI Fix)
+- **Context**: During the `v1.1.0` tag workflow (`run 53311401581`), GitHub Packages, Maven Central, and `npmjs.org` (`@open-shield/nextjs@1.1.0`) all published cleanly, but the final `gh release create v1.1.0 *` call hit a transient GitHub REST API `HTTP 500` when creating the release and uploading 8 binaries simultaneously. Additionally, a naive workflow rerun would have collided with already-published Maven/npm `1.1.0` versions (`409` / `403`).
+- **Decision**: Upgraded `actions/setup-java` to `v5`, decoupled `gh release create --verify-tag` (metadata only) from `gh release upload * --clobber` with a 4-attempt exponential backoff loop, added `workflow_dispatch` `release_tag` repair support, and made both Maven (`409 Conflict` check) and npm (`npm view` pre-check) steps idempotent on job reruns.
+
 ## 2027-01-02 — P0/P1 Security Hardening, Zero-DNS Proxy CIDR Trust & Full Java/TS Cryptographic Parity (`v1.1.0`)
 - **Context**: Comparative security audit across `openshield-core`, `openshield-spring-boot-starter`, `@open-shield/nextjs`, and `openshield-cloud` identified TypeScript parity gaps (`bolaShield.ts` returning `401` without fencing `sessionFingerprint` in `ShieldEngine.revokedSessions` and using unbounded `Set`s; `formShield.ts` falling back to static `"openshield-ephemeral-seed"` with a non-HMAC digest; `aiShield.ts` using an unbounded `Map`; `controlPlane.ts` omitting `gapFindings` posture deductions), a cross-SDK session fingerprint length mismatch (`24` vs `16` hex), an overly permissive optional-tail Italian RAG regex (`rag-it-instruction-override`), and lack of trusted-proxy CIDR peeling / `:port` stripping.
 - **Decisions**:

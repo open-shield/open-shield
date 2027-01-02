@@ -5,6 +5,11 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag to repair/publish GitHub Release assets for (e.g. v1.1.0)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -17,9 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Set up Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -49,10 +56,22 @@ jobs:
             </servers>
           </settings>
           EOF
-          mvn -B -ntp -s /tmp/gh-maven-settings.xml -Prelease clean deploy
+          mvn -B -ntp -Prelease clean verify
           mkdir -p dist-release
           cp openshield-core/target/openshield-core-*.jar dist-release/
           cp openshield-spring-boot-starter/target/openshield-spring-boot-starter-*.jar dist-release/
+
+          set +e
+          mvn -B -ntp -s /tmp/gh-maven-settings.xml -Prelease -DskipTests deploy 2>&1 | tee /tmp/gh-deploy.log
+          DEPLOY_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$DEPLOY_STATUS" -ne 0 ]; then
+            if grep -qiE "409|Conflict|already exists" /tmp/gh-deploy.log; then
+              echo "::notice title=GitHub Packages already published::Artifacts for this version already exist in GitHub Packages; continuing idempotently."
+            else
+              exit "$DEPLOY_STATUS"
+            fi
+          fi
 
       - name: Publish Java SDKs to Maven Central (Sonatype Central Portal)
         env:
@@ -75,9 +94,19 @@ jobs:
             </servers>
           </settings>
           EOF
+            set +e
             mvn -B -ntp -s /tmp/central-maven-settings.xml -Prelease,central deploy \
               -DskipTests \
-              -Dgpg.passphrase="${MAVEN_GPG_PASSPHRASE}"
+              -Dgpg.passphrase="${MAVEN_GPG_PASSPHRASE}" 2>&1 | tee /tmp/central-deploy.log
+            CENTRAL_STATUS=${PIPESTATUS[0]}
+            set -e
+            if [ "$CENTRAL_STATUS" -ne 0 ]; then
+              if grep -qiE "already exists|already published|409" /tmp/central-deploy.log; then
+                echo "::notice title=Maven Central already published::Artifacts already exist on Maven Central; continuing idempotently."
+              else
+                exit "$CENTRAL_STATUS"
+              fi
+            fi
           else
             echo "::notice title=Maven Central secrets not configured yet::Skipping Maven Central publish. Configure MAVEN_CENTRAL_USERNAME, MAVEN_CENTRAL_TOKEN, MAVEN_GPG_PRIVATE_KEY, and MAVEN_GPG_PASSPHRASE in GitHub Repository Secrets to auto-publish cloud.openshield:* to Maven Central."
           fi
@@ -92,9 +121,14 @@ jobs:
           npm run build
           TARBALL=$(npm pack --silent | tail -n 1)
           cp "$TARBALL" ../../dist-release/
+          PKG_VERSION=$(node -p "require('./package.json').version")
           if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "Publishing @open-shield/nextjs to public npm registry with SLSA provenance..."
-            npm publish --provenance --access public
+            if npm view "@open-shield/nextjs@${PKG_VERSION}" version >/dev/null 2>&1; then
+              echo "::notice title=npm package already published::@open-shield/nextjs@${PKG_VERSION} is already live on npmjs.org; skipping duplicate publish."
+            else
+              echo "Publishing @open-shield/nextjs@${PKG_VERSION} to public npm registry with SLSA provenance..."
+              npm publish --provenance --access public
+            fi
           else
             echo "::notice title=NPM_TOKEN not configured yet::Skipping npmjs.org registry upload. Configure NPM_TOKEN in GitHub Repository Secrets to auto-publish @open-shield/nextjs on npmjs.com. The installable tarball ($TARBALL) is attached to the GitHub Release."
           fi
@@ -102,16 +136,38 @@ jobs:
       - name: Generate SHA-256 Checksums & Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           cd dist-release
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          RELEASE_TAG=""
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-              gh release upload "${GITHUB_REF_NAME}" * --clobber
-            else
-              gh release create "${GITHUB_REF_NAME}" * \
-                --title "OpenShield ${GITHUB_REF_NAME}" \
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG:-}" ]; then
+            RELEASE_TAG="${INPUT_TAG}"
+          fi
+
+          if [ -n "${RELEASE_TAG}" ]; then
+            retry_cmd() {
+              local attempt=1
+              while [ "$attempt" -le 4 ]; do
+                if "$@"; then
+                  return 0
+                fi
+                echo "Command failed on attempt ${attempt}/4; retrying in $((attempt * 4))s..."
+                sleep $((attempt * 4))
+                attempt=$((attempt + 1))
+              done
+              return 1
+            }
+
+            if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+              retry_cmd gh release create "${RELEASE_TAG}" \
+                --verify-tag \
+                --title "OpenShield ${RELEASE_TAG}" \
                 --generate-notes
             fi
+            retry_cmd gh release upload "${RELEASE_TAG}" * --clobber
           fi

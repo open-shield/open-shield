@@ -60,8 +60,8 @@ Only when explicitly authorized by the user:
 1. Commit: `git commit -am "chore(release): vX.Y.Z"`
 2. Tag: `git tag vX.Y.Z`
 3. Push: `git push origin main --tags`
-4. GitHub Actions publishes:
-   - Signed GitHub Release with JARs, `-sources.jar`, `-javadoc.jar`, `openshield-nextjs-X.Y.Z.tgz`, and `SHA256SUMS.txt`.
-   - GitHub Packages Maven Registry (`https://maven.pkg.github.com/open-shield/open-shield`).
+4. GitHub Actions publishes (idempotent & rerun-safe across all 4 steps):
+   - Signed GitHub Release with JARs, `-sources.jar`, `-javadoc.jar`, `open-shield-nextjs-X.Y.Z.tgz`, and `SHA256SUMS.txt` (created in two retry-wrapped steps — metadata first, `gh release upload --clobber` second — to avoid GitHub Releases API multipart `HTTP 500` races, with optional `workflow_dispatch` `release_tag` repair input).
+   - GitHub Packages Maven Registry (`https://maven.pkg.github.com/open-shield/open-shield`, ignoring `409 Conflict` on job reruns).
    - Maven Central (`cloud.openshield:*` via `-Prelease,central`, GPG-signed, when `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_TOKEN`, `MAVEN_GPG_PRIVATE_KEY`, and `MAVEN_GPG_PASSPHRASE` are configured).
-   - Public npm Registry (`@open-shield/nextjs` with OIDC `--provenance` when `NPM_TOKEN` is configured).
+   - Public npm Registry (`@open-shield/nextjs` with OIDC `--provenance` when `NPM_TOKEN` is configured, pre-checking `npm view @open-shield/nextjs@X.Y.Z` so workflow reruns never fail on already-published versions).
